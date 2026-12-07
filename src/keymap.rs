@@ -1,0 +1,454 @@
+//! Every key, htop and btop style. Pure: a key press and the current mode in, an
+//! [`Action`] out. The app applies actions; the help dialog lists the same keys.
+
+use crate::columns::ColId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    F(u8),
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Press {
+    pub key: Key,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// From GPUI's keystroke (`key` is the base key name, `key_char` what it types).
+pub fn from_gpui(key: &str, key_char: Option<&str>, shift: bool, ctrl: bool, alt: bool) -> Press {
+    let k = match key {
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "enter" => Key::Enter,
+        "escape" => Key::Escape,
+        "backspace" => Key::Backspace,
+        "tab" => Key::Tab,
+        "space" => Key::Char(' '),
+        _ => {
+            if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=24).contains(n)) {
+                Key::F(n)
+            } else {
+                let typed = key_char.filter(|c| c.chars().count() == 1 && !ctrl && !alt).and_then(|c| c.chars().next());
+                match typed {
+                    Some(c) if !c.is_control() => Key::Char(c),
+                    _ => {
+                        let mut it = key.chars();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => Key::Char(if shift { c.to_ascii_uppercase() } else { c }),
+                            _ => Key::Other,
+                        }
+                    }
+                }
+            }
+        }
+    };
+    Press { key: k, shift, ctrl, alt }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Search,
+    Filter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modal {
+    Kill,
+    Setup,
+    Help,
+    User,
+    Sort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Main,
+    Prompt(PromptKind),
+    Modal(Modal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailTab {
+    Info,
+    Files,
+    Env,
+    Trace,
+    Locks,
+    Affinity,
+    Io,
+}
+
+impl DetailTab {
+    pub const ALL: [DetailTab; 7] = [DetailTab::Info, DetailTab::Files, DetailTab::Env, DetailTab::Trace, DetailTab::Locks, DetailTab::Affinity, DetailTab::Io];
+    pub fn label(self) -> (&'static str, &'static str) {
+        match self {
+            DetailTab::Info => ("Info", "⏎"),
+            DetailTab::Files => ("Files", "l"),
+            DetailTab::Env => ("Env", "e"),
+            DetailTab::Trace => ("strace", "s"),
+            DetailTab::Locks => ("Locks", "x"),
+            DetailTab::Affinity => ("Affinity", "a"),
+            DetailTab::Io => ("I/O", "i"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Box_ {
+    Cpu,
+    Mem,
+    Net,
+    Gpu,
+    Hist,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    // selection
+    MoveSel(i32),
+    PageDown,
+    PageUp,
+    SelFirst,
+    SelLast,
+    // time
+    Cursor(i32),
+    WiderRange,
+    NarrowerRange,
+    Pause,
+    // dialogs and prompts
+    Help,
+    Setup,
+    SetupColors,
+    Search,
+    Filter,
+    NextMatch,
+    SortMenu,
+    UserMenu,
+    Kill,
+    Quit,
+    // views
+    ToggleTree,
+    ToggleThreads,
+    ToggleKernel,
+    TogglePath,
+    SortPrev,
+    SortNext,
+    SortBy(ColId),
+    Invert,
+    Expand,
+    Collapse,
+    ToggleAllFolds,
+    ToggleBox(Box_),
+    IfacePrev,
+    IfaceNext,
+    NextScreen,
+    PrevScreen,
+    ClearFilter,
+    Tab(DetailTab),
+    // act
+    Nice(i32),
+    TagMove,
+    TagChildren,
+    UntagAll,
+    Follow,
+    // prompt
+    PromptChar(char),
+    PromptBack,
+    PromptDone,
+    PromptCancel,
+    // modal
+    Close,
+    ModalMove(i32),
+    ModalPick,
+    SigDigit(u8),
+    SetupTab(i32),
+}
+
+pub fn action(mode: Mode, p: Press) -> Option<Action> {
+    use Action as A;
+    if p.ctrl && matches!(p.key, Key::Char('q') | Key::Char('c')) && matches!(mode, Mode::Main) {
+        return Some(A::Quit);
+    }
+    match mode {
+        Mode::Prompt(kind) => match p.key {
+            Key::Escape => Some(A::PromptCancel),
+            Key::Enter => Some(A::PromptDone),
+            Key::Backspace => Some(A::PromptBack),
+            Key::F(3) if kind == PromptKind::Search => Some(A::NextMatch),
+            Key::Char(c) if !p.ctrl && !p.alt => Some(A::PromptChar(c)),
+            _ => None,
+        },
+        Mode::Modal(m) => {
+            match p.key {
+                Key::Escape | Key::F(10) => return Some(A::Close),
+                Key::F(1) | Key::Char('q') if m == Modal::Help => return Some(A::Close),
+                Key::F(2) if m == Modal::Setup => return Some(A::Close),
+                _ => {}
+            }
+            match m {
+                Modal::Kill => match p.key {
+                    Key::Down => Some(A::ModalMove(1)),
+                    Key::Up => Some(A::ModalMove(-1)),
+                    Key::Right => Some(A::ModalMove(16)),
+                    Key::Left => Some(A::ModalMove(-16)),
+                    Key::Char(c) if c.is_ascii_digit() => Some(A::SigDigit(c as u8 - b'0')),
+                    Key::Enter => Some(A::ModalPick),
+                    _ => None,
+                },
+                Modal::User | Modal::Sort => match p.key {
+                    Key::Down => Some(A::ModalMove(1)),
+                    Key::Up => Some(A::ModalMove(-1)),
+                    Key::Enter => Some(A::ModalPick),
+                    _ => None,
+                },
+                Modal::Setup => match p.key {
+                    Key::Right | Key::Tab => Some(A::SetupTab(1)),
+                    Key::Left => Some(A::SetupTab(-1)),
+                    _ => None,
+                },
+                Modal::Help => None,
+            }
+        }
+        Mode::Main => {
+            let step = if p.shift { 10 } else { 1 };
+            Some(match p.key {
+                Key::Down => A::MoveSel(1),
+                Key::Up => A::MoveSel(-1),
+                Key::PageDown => A::PageDown,
+                Key::PageUp => A::PageUp,
+                Key::Home => A::SelFirst,
+                Key::End => A::SelLast,
+                Key::Left => A::Cursor(-step),
+                Key::Right => A::Cursor(step),
+                Key::Enter => A::Tab(DetailTab::Info),
+                Key::Escape => A::ClearFilter,
+                Key::Tab if p.shift => A::PrevScreen,
+                Key::Tab => A::NextScreen,
+                Key::F(1) => A::Help,
+                Key::F(2) => A::Setup,
+                Key::F(3) => A::Search,
+                Key::F(4) => A::Filter,
+                Key::F(5) => A::ToggleTree,
+                Key::F(6) => A::SortMenu,
+                Key::F(7) => A::Nice(-1),
+                Key::F(8) => A::Nice(1),
+                Key::F(9) => A::Kill,
+                Key::F(10) => A::Quit,
+                Key::Char(c) => match c {
+                    '{' => A::WiderRange,
+                    '}' => A::NarrowerRange,
+                    'h' | '?' => A::Help,
+                    'S' | 'o' => A::Setup,
+                    'C' => A::SetupColors,
+                    '/' => A::Search,
+                    'n' => A::NextMatch,
+                    '\\' | 'f' => A::Filter,
+                    't' => A::ToggleTree,
+                    '<' | ',' => A::SortPrev,
+                    '>' | '.' => A::SortNext,
+                    ']' => A::Nice(-1),
+                    '[' => A::Nice(1),
+                    'k' => A::Kill,
+                    'q' => A::Quit,
+                    'H' => A::ToggleThreads,
+                    'K' => A::ToggleKernel,
+                    'p' => A::TogglePath,
+                    'P' => A::SortBy(ColId::Cpu),
+                    'M' => A::SortBy(ColId::Mem),
+                    'T' => A::SortBy(ColId::Time),
+                    'I' | 'r' => A::Invert,
+                    ' ' => A::TagMove,
+                    'c' => A::TagChildren,
+                    'U' => A::UntagAll,
+                    'F' => A::Follow,
+                    'u' => A::UserMenu,
+                    'Z' | 'z' => A::Pause,
+                    'l' => A::Tab(DetailTab::Files),
+                    'e' => A::Tab(DetailTab::Env),
+                    's' => A::Tab(DetailTab::Trace),
+                    'x' => A::Tab(DetailTab::Locks),
+                    'a' => A::Tab(DetailTab::Affinity),
+                    'i' => A::Tab(DetailTab::Io),
+                    'w' => A::Tab(DetailTab::Info),
+                    '+' | '=' => A::Expand,
+                    '-' => A::Collapse,
+                    '*' => A::ToggleAllFolds,
+                    '1' => A::ToggleBox(Box_::Cpu),
+                    '2' => A::ToggleBox(Box_::Mem),
+                    '3' => A::ToggleBox(Box_::Net),
+                    '4' => A::ToggleBox(Box_::Gpu),
+                    '5' => A::ToggleBox(Box_::Hist),
+                    'b' => A::IfacePrev,
+                    'N' => A::IfaceNext,
+                    _ => return None,
+                },
+                _ => return None,
+            })
+        }
+    }
+}
+
+/// Typing a signal number in the kill dialog: the last two digits pick 1–31, else the
+/// last digit alone. Returns (new buffer, new signal if any).
+pub fn sig_after_digit(buf: &str, d: u8) -> (String, Option<i32>) {
+    let mut b = format!("{buf}{d}");
+    if b.len() > 2 {
+        b = b[b.len() - 2..].to_string();
+    }
+    let nb: i32 = b.parse().unwrap_or(0);
+    let sig = if (1..=31).contains(&nb) {
+        Some(nb)
+    } else if d >= 1 {
+        Some(d as i32)
+    } else {
+        None
+    };
+    (b, sig)
+}
+
+/// The help dialog: (section, [(keys, what)]).
+pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Navigation",
+        &[
+            ("↑ ↓ PgUp PgDn Home End", "select process"),
+            ("← →  ⇧← ⇧→", "move time cursor (×10)"),
+            ("{ }", "wider / narrower range"),
+            ("Esc", "clear filter / search"),
+            ("Tab ⇧Tab", "next / previous screen"),
+        ],
+    ),
+    (
+        "Views",
+        &[
+            ("F5 t", "tree / list"),
+            ("+ − *", "expand / collapse / all"),
+            ("H", "userland threads"),
+            ("K", "kernel threads"),
+            ("p", "program path"),
+            ("u", "only one user"),
+            ("1–5", "toggle boxes"),
+            ("b N", "network interface"),
+        ],
+    ),
+    (
+        "Sorting",
+        &[("F6 < > , .", "pick sort column"), ("P M T", "cpu / memory / time"), ("I r", "invert order"), ("click header", "sort, click again inverts")],
+    ),
+    ("Find", &[("F3 /", "search (moves selection)"), ("F3 n", "next match"), ("F4 \\ f", "filter (hides others)"), ("!regex", "regex filter (btop)")]),
+    (
+        "Act",
+        &[
+            ("F9 k", "send signal"),
+            ("F7 ]  F8 [", "nice − / nice +"),
+            ("Space", "tag and move down"),
+            ("c", "tag with children"),
+            ("U", "untag all"),
+            ("F", "follow process"),
+            ("Z z", "pause updates"),
+        ],
+    ),
+    (
+        "Inspect",
+        &[
+            ("Enter w", "info"),
+            ("l", "open files (lsof)"),
+            ("e", "environment"),
+            ("s", "trace syscalls (strace)"),
+            ("x", "file locks"),
+            ("a", "cpu affinity"),
+            ("i", "i/o priority"),
+            ("F2 S o", "setup"),
+            ("F10 q", "quit"),
+        ],
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: &str, c: Option<&str>, shift: bool) -> Press {
+        from_gpui(k, c, shift, false, false)
+    }
+
+    #[test]
+    fn gpui_keys_decode() {
+        assert_eq!(key("f10", None, false).key, Key::F(10));
+        assert_eq!(key("h", Some("H"), true).key, Key::Char('H'));
+        assert_eq!(key("h", None, true).key, Key::Char('H'));
+        assert_eq!(key("space", Some(" "), false).key, Key::Char(' '));
+        assert_eq!(key("[", Some("{"), true).key, Key::Char('{'));
+        assert_eq!(key("\\", Some("\\"), false).key, Key::Char('\\'));
+        assert_eq!(key("left", None, true), Press { key: Key::Left, shift: true, ctrl: false, alt: false });
+        assert_eq!(key("tab", None, true).key, Key::Tab);
+        assert_eq!(key("f", Some("f"), false).key, Key::Char('f'));
+        assert_eq!(key("shift", None, true).key, Key::Other);
+    }
+
+    #[test]
+    fn main_mode_bindings() {
+        let m = |k: &str, c: &str, s: bool| action(Mode::Main, key(k, Some(c), s));
+        assert_eq!(m("h", "H", true), Some(Action::ToggleThreads));
+        assert_eq!(m("h", "h", false), Some(Action::Help));
+        assert_eq!(m("p", "P", true), Some(Action::SortBy(ColId::Cpu)));
+        assert_eq!(m("p", "p", false), Some(Action::TogglePath));
+        assert_eq!(m("[", "{", true), Some(Action::WiderRange));
+        assert_eq!(m("]", "]", false), Some(Action::Nice(-1)));
+        assert_eq!(m("space", " ", false), Some(Action::TagMove));
+        assert_eq!(m("z", "Z", true), Some(Action::Pause));
+        assert_eq!(m("3", "3", false), Some(Action::ToggleBox(Box_::Net)));
+        assert_eq!(action(Mode::Main, key("left", None, true)), Some(Action::Cursor(-10)));
+        assert_eq!(action(Mode::Main, key("right", None, false)), Some(Action::Cursor(1)));
+        assert_eq!(action(Mode::Main, key("f9", None, false)), Some(Action::Kill));
+        assert_eq!(action(Mode::Main, key("tab", None, true)), Some(Action::PrevScreen));
+        assert_eq!(m("y", "y", false), None);
+    }
+
+    #[test]
+    fn prompt_and_modal_bindings() {
+        let p = Mode::Prompt(PromptKind::Search);
+        assert_eq!(action(p, key("q", Some("q"), false)), Some(Action::PromptChar('q')));
+        assert_eq!(action(p, key("f3", None, false)), Some(Action::NextMatch));
+        assert_eq!(action(Mode::Prompt(PromptKind::Filter), key("f3", None, false)), None);
+        assert_eq!(action(p, key("escape", None, false)), Some(Action::PromptCancel));
+        let k = Mode::Modal(Modal::Kill);
+        assert_eq!(action(k, key("9", Some("9"), false)), Some(Action::SigDigit(9)));
+        assert_eq!(action(k, key("right", None, false)), Some(Action::ModalMove(16)));
+        assert_eq!(action(k, key("enter", None, false)), Some(Action::ModalPick));
+        assert_eq!(action(Mode::Modal(Modal::Help), key("q", Some("q"), false)), Some(Action::Close));
+        assert_eq!(action(Mode::Modal(Modal::Setup), key("f2", None, false)), Some(Action::Close));
+        assert_eq!(action(Mode::Modal(Modal::Setup), key("tab", None, false)), Some(Action::SetupTab(1)));
+    }
+
+    #[test]
+    fn signal_digits() {
+        assert_eq!(sig_after_digit("", 9), ("9".into(), Some(9)));
+        assert_eq!(sig_after_digit("1", 5), ("15".into(), Some(15)));
+        assert_eq!(sig_after_digit("15", 9), ("59".into(), Some(9)));
+        assert_eq!(sig_after_digit("3", 0), ("30".into(), Some(30)));
+        assert_eq!(sig_after_digit("9", 0), ("90".into(), None));
+    }
+}

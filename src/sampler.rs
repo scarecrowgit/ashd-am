@@ -1,0 +1,638 @@
+//! The background sampler: reads /proc and /sys on its own thread, turns counters into
+//! rates, feeds the history (2 s and 10 s tiers, 10 s on disk) and hands each live
+//! [`Snapshot`] to the UI. The UI thread never touches /proc for the table or meters.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::history::{COARSE_STEP, FINE_STEP, History};
+use crate::model::{DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, ProcRow, Snapshot, SysFrame};
+use crate::store::{self, Store};
+use crate::sys::inspect;
+use crate::sys::process::{ProcReader, RawProc};
+use crate::sys::procfs::{self, CpuTicks};
+use crate::sys::system::{self, Gpu, Sensors};
+
+pub enum Cmd {
+    Interval(Duration),
+    Threads(bool),
+}
+
+pub fn now_unix() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct PCount {
+    ticks: u64,
+    rd: u64,
+    wr: u64,
+    blkio: u64,
+    gpu_ns: u64,
+}
+
+/// Every cumulative counter read in one sample.
+#[derive(Clone, Default)]
+struct Counters {
+    t: f64,
+    cpu: CpuTicks,
+    cores: Vec<CpuTicks>,
+    disks: HashMap<String, (u64, u64)>,
+    net: HashMap<String, (u64, u64)>,
+    procs: HashMap<(u32, u64), PCount>,
+}
+
+/// Point-in-time values of one sample.
+#[derive(Clone, Default)]
+struct Gauges {
+    mem: procfs::MemInfo,
+    load: [f32; 3],
+    gpu: Option<crate::model::GpuPoint>,
+    ctemp: Option<f32>,
+    freq: Option<f32>,
+}
+
+/// GPU time per process from DRM fdinfo (own processes; others' fdinfo is not readable).
+#[derive(Default)]
+struct GpuProcs {
+    holders: HashMap<u32, Vec<u32>>,
+    scanned: Option<Instant>,
+}
+
+impl GpuProcs {
+    fn rescan(&mut self, me: u32, raws: &[RawProc]) {
+        self.holders.clear();
+        for p in raws.iter().filter(|p| p.kind == Kind::Proc && p.uid == me) {
+            let Ok(dir) = fs::read_dir(format!("/proc/{}/fd", p.pid)) else { continue };
+            let mut fds = Vec::new();
+            for e in dir.flatten() {
+                if let Ok(t) = fs::read_link(e.path())
+                    && t.as_os_str().to_string_lossy().starts_with("/dev/dri/renderD")
+                    && let Some(fd) = e.file_name().to_str().and_then(|s| s.parse().ok())
+                {
+                    fds.push(fd);
+                }
+            }
+            if !fds.is_empty() {
+                self.holders.insert(p.pid, fds);
+            }
+        }
+        self.scanned = Some(Instant::now());
+    }
+
+    fn busy_ns(&self, pid: u32) -> u64 {
+        let Some(fds) = self.holders.get(&pid) else { return 0 };
+        let mut by_client: HashMap<u64, u64> = HashMap::new();
+        for fd in fds {
+            if let Some((id, ns)) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok().and_then(|s| procfs::parse_drm_fdinfo(&s)) {
+                let e = by_client.entry(id).or_insert(0);
+                *e = (*e).max(ns);
+            }
+        }
+        by_client.values().sum()
+    }
+}
+
+const SHELLS: [&str; 11] = ["bash", "zsh", "fish", "sh", "dash", "nu", "xonsh", "elvish", "ksh", "tcsh", "csh"];
+
+/// A history frame: totals plus the process rows of that moment.
+pub type HistFrame = (SysFrame, Vec<ProcRow>);
+
+pub struct Sampler {
+    reader: ProcReader,
+    users: HashMap<u32, Arc<str>>,
+    users_at: Instant,
+    pub machine: Arc<Machine>,
+    sensors: Sensors,
+    gpu: Option<Gpu>,
+    ifaces: Vec<IfaceInfo>,
+    ifaces_at: Instant,
+    mounts: Vec<procfs::Mount>,
+    mounts_at: Instant,
+    keys: HashMap<(u32, u64), Key>,
+    next_key: Key,
+    prev: Option<Counters>,
+    fine_prev: Option<Counters>,
+    coarse_prev: Option<Counters>,
+    gpu_procs: GpuProcs,
+    seq: u64,
+    pub threads: bool,
+    started: f64,
+    // event detectors
+    oom_prev: Option<u64>,
+    suspend_prev: Option<f64>,
+    pressure_quiet_until: f64,
+    evented: HashSet<Key>,
+    fine_rows_prev: HashMap<Key, (u32, Arc<str>, u64)>,
+}
+
+fn clock(id: libc::clockid_t) -> f64 {
+    // SAFETY: clock_gettime writes into the timespec we own.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(id, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+fn read(p: &str) -> String {
+    fs::read_to_string(p).unwrap_or_default()
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let long_ago = Instant::now() - Duration::from_secs(3600);
+        Sampler {
+            reader: ProcReader::new(),
+            users: HashMap::new(),
+            users_at: long_ago,
+            machine: Arc::new(system::machine()),
+            sensors: Sensors::find(),
+            gpu: system::find_gpu(),
+            ifaces: Vec::new(),
+            ifaces_at: long_ago,
+            mounts: Vec::new(),
+            mounts_at: long_ago,
+            keys: HashMap::new(),
+            next_key: 1,
+            prev: None,
+            fine_prev: None,
+            coarse_prev: None,
+            gpu_procs: GpuProcs::default(),
+            seq: 0,
+            threads: false,
+            started: now_unix(),
+            oom_prev: None,
+            suspend_prev: None,
+            pressure_quiet_until: 0.0,
+            evented: HashSet::new(),
+            fine_rows_prev: HashMap::new(),
+        }
+    }
+
+    fn user(&mut self, uid: u32) -> Arc<str> {
+        if let Some(u) = self.users.get(&uid) {
+            return u.clone();
+        }
+        if self.users_at.elapsed() > Duration::from_secs(30) {
+            self.users = system::users().into_iter().map(|(k, v)| (k, Arc::from(v.as_str()))).collect();
+            self.users_at = Instant::now();
+        }
+        let u: Arc<str> = self.users.get(&uid).cloned().unwrap_or_else(|| Arc::from(uid.to_string().as_str()));
+        self.users.insert(uid, u.clone());
+        u
+    }
+
+    /// One sample. Returns the live snapshot plus the frames due for history.
+    pub fn sample(&mut self) -> (Snapshot, Option<HistFrame>, Option<HistFrame>) {
+        let t = now_unix();
+        let raws = self.reader.read_all(self.threads);
+        if self.gpu_procs.scanned.is_none_or(|s| s.elapsed() > Duration::from_secs(5)) {
+            self.gpu_procs.rescan(self.machine.me_uid, &raws);
+        }
+
+        // ── counters ──
+        let (cpu, cores) = procfs::parse_proc_stat(&read("/proc/stat"));
+        let disks: HashMap<String, (u64, u64)> = procfs::parse_diskstats(&read("/proc/diskstats")).into_iter().map(|(n, r, w)| (n, (r, w))).collect();
+        let net: HashMap<String, (u64, u64)> = procfs::parse_net_dev(&read("/proc/net/dev")).into_iter().map(|(n, r, w)| (n, (r, w))).collect();
+        let mut procs = HashMap::with_capacity(raws.len());
+        for p in &raws {
+            let gpu_ns = if p.kind == Kind::Proc { self.gpu_procs.busy_ns(p.pid) } else { 0 };
+            procs.insert((p.pid, p.starttime), PCount { ticks: p.ticks, rd: p.rd, wr: p.wr, blkio: p.blkio, gpu_ns });
+        }
+        let cur = Counters { t, cpu, cores, disks, net, procs };
+
+        // ── gauges ──
+        let (load, _, _) = procfs::parse_loadavg(&read("/proc/loadavg"));
+        let g = Gauges {
+            mem: procfs::parse_meminfo(&read("/proc/meminfo")),
+            load,
+            gpu: self.gpu.as_ref().map(|g| g.read()),
+            ctemp: self.sensors.cpu_temp(),
+            freq: self.sensors.cpu_freq(),
+        };
+
+        // ── keys ──
+        let mut alive_keys: HashSet<(u32, u64)> = HashSet::new();
+        for p in raws.iter().filter(|p| p.kind != Kind::Thread) {
+            alive_keys.insert((p.pid, p.starttime));
+            if !self.keys.contains_key(&(p.pid, p.starttime)) {
+                self.keys.insert((p.pid, p.starttime), self.next_key);
+                self.next_key = self.next_key.wrapping_add(1).max(1);
+            }
+        }
+        self.keys.retain(|k, _| alive_keys.contains(k));
+
+        if self.ifaces_at.elapsed() > Duration::from_secs(10) {
+            self.ifaces = system::interfaces();
+            self.ifaces_at = Instant::now();
+        }
+        if self.mounts_at.elapsed() > Duration::from_secs(10) {
+            self.mounts = procfs::parse_mounts(&read("/proc/self/mounts"));
+            self.mounts_at = Instant::now();
+        }
+
+        let prev = self.prev.take();
+        let live_rows = self.rows(&raws, prev.as_ref(), &cur, true);
+        let (frame, splits) = self.frame(prev.as_ref(), &cur, &g, &live_rows);
+        let disks = self.disk_use(prev.as_ref(), &cur);
+        let uptime = clock(libc::CLOCK_BOOTTIME);
+
+        let fine = if self.fine_prev.as_ref().is_none_or(|p| t - p.t >= FINE_STEP - 0.25) {
+            let prev = self.fine_prev.take();
+            let rows = self.rows(&raws, prev.as_ref(), &cur, false);
+            let (f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            self.fine_prev = Some(cur.clone());
+            prev.map(|_| (f, rows))
+        } else {
+            None
+        };
+        let coarse = if self.coarse_prev.as_ref().is_none_or(|p| t - p.t >= COARSE_STEP - 0.25) {
+            let prev = self.coarse_prev.take();
+            let rows = self.rows(&raws, prev.as_ref(), &cur, false);
+            let (f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            self.coarse_prev = Some(cur.clone());
+            prev.map(|_| (f, rows))
+        } else {
+            None
+        };
+        self.prev = Some(cur);
+        self.seq += 1;
+        let snap = Snapshot {
+            seq: self.seq,
+            t,
+            frame,
+            cores: splits,
+            procs: Arc::new(live_rows),
+            disks,
+            ifaces: self.ifaces.clone(),
+            uptime,
+            machine: self.machine.clone(),
+        };
+        (snap, fine, coarse)
+    }
+
+    fn rows(&mut self, raws: &[RawProc], prev: Option<&Counters>, cur: &Counters, live: bool) -> Vec<ProcRow> {
+        let dt = prev.map(|p| (cur.t - p.t).max(1e-3)).unwrap_or(1.0);
+        let clk = self.reader.clk_tck;
+        let mut out = Vec::with_capacity(raws.len());
+        for p in raws {
+            if !live && p.kind == Kind::Thread {
+                continue;
+            }
+            let c = cur.procs.get(&(p.pid, p.starttime)).copied().unwrap_or_default();
+            let pc = prev.and_then(|pr| pr.procs.get(&(p.pid, p.starttime)).copied());
+            let (cpu, io, iow, gpu) = match pc {
+                Some(pc) => (
+                    c.ticks.saturating_sub(pc.ticks) as f64 / clk / dt * 100.0,
+                    (c.rd + c.wr).saturating_sub(pc.rd + pc.wr) as f64 / dt / 1_048_576.0,
+                    c.blkio.saturating_sub(pc.blkio) as f64 / clk / dt * 100.0,
+                    c.gpu_ns.saturating_sub(pc.gpu_ns) as f64 / 1e9 / dt * 100.0,
+                ),
+                None => (0.0, 0.0, 0.0, 0.0),
+            };
+            let key = if p.kind == Kind::Thread { 0 } else { self.keys.get(&(p.pid, p.starttime)).copied().unwrap_or(0) };
+            let user = self.user(p.uid);
+            out.push(ProcRow {
+                key,
+                pid: p.pid,
+                ppid: p.ppid,
+                kind: p.kind,
+                uid: p.uid,
+                user,
+                name: p.name.clone(),
+                cmd: p.cmd.clone(),
+                state: p.state,
+                prio: p.prio,
+                nice: p.nice,
+                threads: p.threads,
+                cpu: cpu as f32,
+                rss_kb: p.rss_kb,
+                virt_kb: p.virt_kb,
+                shr_kb: p.shr_kb,
+                time_s: p.ticks as f64 / clk,
+                start_t: p.start_t,
+                rd_bytes: p.rd,
+                wr_bytes: p.wr,
+                io_rate: io as f32,
+                iowait: (iow as f32).min(100.0),
+                gpu: (gpu as f32).min(100.0),
+                ioprio: if live && p.kind != Kind::Kernel { inspect::ioprio(p.pid, p.nice) } else { None },
+            });
+        }
+        out
+    }
+
+    fn frame(&self, prev: Option<&Counters>, cur: &Counters, g: &Gauges, rows: &[ProcRow]) -> (SysFrame, Vec<procfs::CpuSplit>) {
+        let dt = prev.map(|p| (cur.t - p.t).max(1e-3)).unwrap_or(1.0);
+        let total = prev.map(|p| procfs::cpu_split(&p.cpu, &cur.cpu)).unwrap_or_default();
+        let splits: Vec<procfs::CpuSplit> =
+            cur.cores.iter().enumerate().map(|(i, c)| prev.and_then(|p| p.cores.get(i)).map(|p| procfs::cpu_split(p, c)).unwrap_or_default()).collect();
+        let (mut dr, mut dw) = (0.0f64, 0.0f64);
+        if let Some(p) = prev {
+            for (name, (r, w)) in &cur.disks {
+                if !procfs::is_whole_disk(name) {
+                    continue;
+                }
+                if let Some((pr, pw)) = p.disks.get(name) {
+                    dr += r.saturating_sub(*pr) as f64 * 512.0;
+                    dw += w.saturating_sub(*pw) as f64 * 512.0;
+                }
+            }
+        }
+        let mut net: Vec<NetPoint> = Vec::new();
+        for (name, (rx, tx)) in &cur.net {
+            let (d, u) = prev
+                .and_then(|p| p.net.get(name))
+                .map(|(prx, ptx)| (rx.saturating_sub(*prx) as f64 / dt / 1e6, tx.saturating_sub(*ptx) as f64 / dt / 1e6))
+                .unwrap_or((0.0, 0.0));
+            net.push(NetPoint { iface: name.clone(), down: d as f32, up: u as f32, rx_total: *rx as f64, tx_total: *tx as f64 });
+        }
+        net.sort_by(|a, b| a.iface.cmp(&b.iface));
+        let gib = |kb: u64| kb as f32 / 1_048_576.0;
+        let m = &g.mem;
+        let mut tasks = [0u32; 4];
+        for r in rows {
+            match r.kind {
+                Kind::Proc => {
+                    tasks[0] += 1;
+                    tasks[1] += r.threads;
+                }
+                Kind::Kernel => tasks[2] += 1,
+                Kind::Thread => {}
+            }
+            if r.state == 'R' && r.kind != Kind::Thread {
+                tasks[3] += 1;
+            }
+        }
+        let f = SysFrame {
+            t: cur.t,
+            cpu: total.total,
+            cores: splits.iter().map(|s| s.total).collect(),
+            usr: total.user,
+            sys: total.system,
+            nice: total.nice,
+            irq: total.irq,
+            iow: total.iowait,
+            load: g.load,
+            mem: gib(m.used()),
+            shm: gib(m.shmem),
+            buf: gib(m.buffers),
+            cache: gib(m.cache()),
+            avail: gib(m.available),
+            mtot: gib(m.total),
+            swap: gib(m.swap_used()),
+            stot: gib(m.swap_total),
+            dr: (dr / dt / 1_048_576.0) as f32,
+            dw: (dw / dt / 1_048_576.0) as f32,
+            net,
+            gpu: g.gpu.clone(),
+            ctemp: g.ctemp,
+            freq: g.freq,
+            tasks,
+        };
+        (f, splits)
+    }
+
+    fn disk_use(&self, prev: Option<&Counters>, cur: &Counters) -> Vec<DiskUse> {
+        let dt = prev.map(|p| (cur.t - p.t).max(1e-3)).unwrap_or(1.0);
+        self.mounts
+            .iter()
+            .filter_map(|m| {
+                let (used, size) = system::fs_usage(&m.dir)?;
+                if size == 0 {
+                    return None;
+                }
+                let dev = system::dev_name(&m.dev);
+                let (r, w) = match (cur.disks.get(&dev), prev.and_then(|p| p.disks.get(&dev))) {
+                    (Some((r, w)), Some((pr, pw))) => {
+                        ((r.saturating_sub(*pr) as f64 * 512.0 / dt / 1_048_576.0) as f32, (w.saturating_sub(*pw) as f64 * 512.0 / dt / 1_048_576.0) as f32)
+                    }
+                    _ => (0.0, 0.0),
+                };
+                Some(DiskUse { dir: m.dir.clone(), used, size, r, w })
+            })
+            .collect()
+    }
+
+    /// Event lane detectors, run once per fine frame.
+    fn detect_events(&mut self, t: f64, rows: &[ProcRow], hist: &History) -> Vec<Event> {
+        let mut ev = Vec::new();
+        // resume from suspend: boot clock runs on while the monotonic clock stops
+        let gap = clock(libc::CLOCK_BOOTTIME) - clock(libc::CLOCK_MONOTONIC);
+        if let Some(prev) = self.suspend_prev
+            && gap - prev > 5.0
+        {
+            ev.push(Event { t, kind: EventKind::Info, text: "resume from suspend".into() });
+        }
+        self.suspend_prev = Some(gap);
+
+        // OOM kills
+        let oom = procfs::parse_vmstat(&read("/proc/vmstat"), "oom_kill");
+        if let Some(prev) = self.oom_prev
+            && oom > prev
+        {
+            let alive: HashSet<Key> = rows.iter().map(|r| r.key).collect();
+            let victim = self.fine_rows_prev.iter().filter(|(k, _)| !alive.contains(k)).max_by_key(|(_, v)| v.2);
+            let text = match victim {
+                Some((_, (pid, name, _))) => format!("OOM killer: {name} (pid {pid})"),
+                None => "OOM killer".to_string(),
+            };
+            ev.push(Event { t, kind: EventKind::Err, text });
+        }
+        self.oom_prev = Some(oom);
+
+        // memory pressure
+        let some10 = procfs::parse_pressure_some10(&read("/proc/pressure/memory"));
+        if some10 >= 10.0 && t >= self.pressure_quiet_until {
+            let kswapd = rows.iter().any(|r| r.name.starts_with("kswapd") && r.cpu > 1.0);
+            let text = if kswapd { "kswapd0 · memory pressure".to_string() } else { format!("memory pressure · {some10:.0}% stalled") };
+            ev.push(Event { t, kind: EventKind::Warn, text });
+            self.pressure_quiet_until = t + 600.0;
+        }
+
+        // notable jobs: a command that burned 15 cpu-seconds or moved 1 GiB, at its start
+        let by_pid: HashMap<u32, &ProcRow> = rows.iter().map(|r| (r.pid, r)).collect();
+        for r in rows {
+            if r.kind != Kind::Proc || self.evented.contains(&r.key) || r.start_t < self.started - 60.0 {
+                continue;
+            }
+            if r.time_s < 15.0 && r.rd_bytes + r.wr_bytes < (1 << 30) {
+                continue;
+            }
+            // climb to the command the user started (stop at shells and old parents)
+            let mut root = r;
+            while let Some(p) = by_pid.get(&root.ppid) {
+                if p.kind != Kind::Proc || p.pid <= 1 || SHELLS.contains(&&*p.name) || p.start_t < root.start_t - 600.0 {
+                    break;
+                }
+                root = p;
+            }
+            let fresh = !self.evented.contains(&root.key);
+            self.evented.insert(r.key);
+            self.evented.insert(root.key);
+            if fresh && root.start_t >= self.started - 60.0 {
+                ev.push(Event { t: root.start_t.max(hist.oldest().unwrap_or(root.start_t)), kind: EventKind::Run, text: job_label(&root.cmd) });
+            }
+        }
+        self.fine_rows_prev = rows.iter().map(|r| (r.key, (r.pid, r.name.clone(), r.rss_kb))).collect();
+        ev
+    }
+}
+
+/// "/nix/store/…/bin/cargo build --release" → "cargo build --release" (≤ 48 chars).
+pub fn job_label(cmd: &str) -> String {
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let mut s = base.to_string();
+    for p in parts {
+        let next = if p.contains('/') && p.len() > 20 { p.rsplit('/').find(|x| !x.is_empty()).unwrap_or(p) } else { p };
+        if s.len() + 1 + next.len() > 48 {
+            s.push_str(" …");
+            break;
+        }
+        s.push(' ');
+        s.push_str(next);
+    }
+    s
+}
+
+/// Spawn the sampler thread. Snapshots go to `out` (dropped when the UI is busy); the
+/// history is updated in place. With `persist`, the 10 s log and rollups are written.
+pub fn spawn(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapshot>>>, interval: Duration) -> mpsc::Sender<Cmd> {
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    std::thread::Builder::new().name("ashd-am-sampler".into()).spawn(move || run(hist, out, rx, interval)).expect("spawn sampler");
+    tx
+}
+
+/// Open the store, seed the history from disk.
+pub fn load_history(hist: &Arc<RwLock<History>>) -> Option<Store> {
+    let dir = store::state_dir();
+    let (s10, s5, ev) = store::load(&dir);
+    let now = now_unix();
+    let writer = Store::open(&dir);
+    if let Ok(mut h) = hist.write() {
+        h.load(s10, s5, ev, now);
+        let rolled = h.age_out(now);
+        if let Some(w) = &writer {
+            w.append_rollups(&rolled);
+        }
+    }
+    if let Some(w) = &writer {
+        w.trim(now);
+    }
+    writer
+}
+
+fn run(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapshot>>>, rx: mpsc::Receiver<Cmd>, mut interval: Duration) {
+    let writer = load_history(&hist);
+    let mut s = Sampler::new();
+    let mut next = Instant::now();
+    let mut trimmed = Instant::now();
+    loop {
+        let wait = next.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(Cmd::Interval(d)) => {
+                interval = d.max(Duration::from_millis(100));
+                next = Instant::now();
+                continue;
+            }
+            Ok(Cmd::Threads(on)) => {
+                s.threads = on;
+                next = Instant::now();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        next = Instant::now() + interval;
+        let (snap, fine, coarse) = s.sample();
+        let t = snap.t;
+        let mut to_persist: Vec<Event> = Vec::new();
+        let mut rolled = Vec::new();
+        if fine.is_some() || coarse.is_some() {
+            let events = match (&fine, hist.read()) {
+                (Some((_, rows)), Ok(h)) => s.detect_events(t, rows, &h),
+                _ => Vec::new(),
+            };
+            if let Ok(mut h) = hist.write() {
+                if let Some((f, rows)) = &fine {
+                    h.push_sys(f.clone());
+                    h.push_procs(false, f.t, rows);
+                }
+                if let Some((f, rows)) = &coarse {
+                    h.push_procs(true, f.t, rows);
+                }
+                for e in events {
+                    h.push_event(e.clone());
+                    to_persist.push(e);
+                }
+                rolled = h.age_out(t);
+            }
+        }
+        if let Some(w) = &writer {
+            if let Some((f, _)) = &coarse {
+                w.append_sys10(f);
+            }
+            w.append_rollups(&rolled);
+            for e in &to_persist {
+                w.append_event(e);
+            }
+            if trimmed.elapsed() > Duration::from_secs(3600) {
+                w.trim(t);
+                trimmed = Instant::now();
+            }
+        }
+        if let Some(out) = &out {
+            match out.try_send(Arc::new(snap)) {
+                Ok(()) | Err(smol::channel::TrySendError::Full(_)) => {}
+                Err(smol::channel::TrySendError::Closed(_)) => break,
+            }
+        }
+    }
+}
+
+/// Headless recorder (`ashd-am --record`): history without a window.
+pub fn record_forever() {
+    let hist = Arc::new(RwLock::new(History::new()));
+    let _tx = spawn(hist, None, Duration::from_secs(2));
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_labels() {
+        assert_eq!(job_label("/nix/store/abc-cargo/bin/cargo build --release"), "cargo build --release");
+        assert_eq!(job_label("rsync -a /home/user/ /run/media/user/KINGSTON/backup/really/long/path"), "rsync -a /home/user/ path");
+        assert!(job_label(&format!("x {}", "y ".repeat(60))).ends_with('…'));
+    }
+
+    #[test]
+    fn sampler_reads_this_machine() {
+        let mut s = Sampler::new();
+        let (a, _, _) = s.sample();
+        std::thread::sleep(Duration::from_millis(250));
+        let (b, fine, coarse) = s.sample();
+        assert!(b.seq > a.seq);
+        assert!(b.procs.iter().any(|p| p.pid == std::process::id()));
+        assert!(b.frame.mtot > 0.0);
+        assert!(!b.frame.cores.is_empty());
+        assert!(b.frame.cpu >= 0.0 && b.frame.cpu <= 100.0);
+        assert!(b.procs.iter().filter(|p| p.kind != Kind::Thread).all(|p| p.key != 0));
+        // the first sample opens the tiers; the second is too early for a new frame
+        assert!(fine.is_none() && coarse.is_none());
+    }
+}

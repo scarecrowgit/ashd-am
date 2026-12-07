@@ -1,0 +1,324 @@
+//! Setup (F2) state, saved to `$XDG_CONFIG_HOME/ashd-am/settings.json`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::columns::{ColId, Screen, default_screens, normalize};
+use crate::format::ClockFmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RangeKind {
+    #[serde(rename = "5m")]
+    M5,
+    #[serde(rename = "1h")]
+    H1,
+    #[serde(rename = "24h")]
+    H24,
+    #[serde(rename = "7d")]
+    D7,
+}
+
+impl RangeKind {
+    pub const ALL: [RangeKind; 4] = [RangeKind::M5, RangeKind::H1, RangeKind::H24, RangeKind::D7];
+    /// (buckets, seconds per bucket) — the mock's 60×5 s, 120×30 s, 144×10 min, 168×1 h.
+    pub fn grid(self) -> (usize, f64) {
+        match self {
+            RangeKind::M5 => (60, 5.0),
+            RangeKind::H1 => (120, 30.0),
+            RangeKind::H24 => (144, 600.0),
+            RangeKind::D7 => (168, 3600.0),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            RangeKind::M5 => "5 min",
+            RangeKind::H1 => "1 hour",
+            RangeKind::H24 => "24 h",
+            RangeKind::D7 => "7 days",
+        }
+    }
+    pub fn clock(self) -> ClockFmt {
+        match self {
+            RangeKind::M5 => ClockFmt::Hms,
+            RangeKind::H1 | RangeKind::H24 => ClockFmt::Hm,
+            RangeKind::D7 => ClockFmt::DayHm,
+        }
+    }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|r| *r == self).unwrap_or(0)
+    }
+    /// `{` wider, `}` narrower.
+    pub fn wider(self) -> Self {
+        Self::ALL[(self.index() + 1).min(3)]
+    }
+    pub fn narrower(self) -> Self {
+        Self::ALL[self.index().saturating_sub(1)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuStyle {
+    Bar,
+    Text,
+    Graph,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    pub tree: bool,
+    pub shadow: bool,
+    pub hide_kernel: bool,
+    pub hide_threads: bool,
+    pub thread_color: bool,
+    pub path: bool,
+    pub basename: bool,
+    pub large: bool,
+    pub highlight: bool,
+    pub from1: bool,
+    pub irix: bool,
+    pub detail: bool,
+    pub freq: bool,
+    pub temp: bool,
+    pub net_fixed: bool,
+    pub mouse: bool,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Display {
+            tree: true,
+            shadow: false,
+            hide_kernel: true,
+            hide_threads: true,
+            thread_color: true,
+            path: true,
+            basename: true,
+            large: true,
+            highlight: true,
+            from1: false,
+            irix: true,
+            detail: false,
+            freq: true,
+            temp: true,
+            net_fixed: false,
+            mouse: true,
+        }
+    }
+}
+
+/// The checkboxes of "Display options": (field, label, key hint).
+pub const DISPLAY_OPTS: [(&str, &str, &str); 16] = [
+    ("tree", "Tree view", "t"),
+    ("shadow", "Shadow other users' processes", ""),
+    ("hide_kernel", "Hide kernel threads", "K"),
+    ("hide_threads", "Hide userland process threads", "H"),
+    ("thread_color", "Display threads in a different color", ""),
+    ("path", "Show program path", "p"),
+    ("basename", "Highlight program basename", ""),
+    ("large", "Highlight large numbers in memory counters", ""),
+    ("highlight", "Highlight new and old processes", ""),
+    ("from1", "Count CPUs from 1 instead of 0", ""),
+    ("irix", "Irix mode: CPU% relative to one core", ""),
+    ("detail", "Detailed CPU time (user / system / nice / irq)", ""),
+    ("freq", "Show CPU frequency", ""),
+    ("temp", "Show CPU temperature", ""),
+    ("net_fixed", "Fixed network scale (1 Gb/s) instead of auto", ""),
+    ("mouse", "Enable mouse control", ""),
+];
+
+impl Display {
+    pub fn get(&self, id: &str) -> bool {
+        *self.field(id).unwrap_or(&false)
+    }
+    pub fn toggle(&mut self, id: &str) {
+        if let Some(v) = self.field_mut(id) {
+            *v = !*v;
+        }
+    }
+    fn field(&self, id: &str) -> Option<&bool> {
+        Some(match id {
+            "tree" => &self.tree,
+            "shadow" => &self.shadow,
+            "hide_kernel" => &self.hide_kernel,
+            "hide_threads" => &self.hide_threads,
+            "thread_color" => &self.thread_color,
+            "path" => &self.path,
+            "basename" => &self.basename,
+            "large" => &self.large,
+            "highlight" => &self.highlight,
+            "from1" => &self.from1,
+            "irix" => &self.irix,
+            "detail" => &self.detail,
+            "freq" => &self.freq,
+            "temp" => &self.temp,
+            "net_fixed" => &self.net_fixed,
+            "mouse" => &self.mouse,
+            _ => return None,
+        })
+    }
+    fn field_mut(&mut self, id: &str) -> Option<&mut bool> {
+        Some(match id {
+            "tree" => &mut self.tree,
+            "shadow" => &mut self.shadow,
+            "hide_kernel" => &mut self.hide_kernel,
+            "hide_threads" => &mut self.hide_threads,
+            "thread_color" => &mut self.thread_color,
+            "path" => &mut self.path,
+            "basename" => &mut self.basename,
+            "large" => &mut self.large,
+            "highlight" => &mut self.highlight,
+            "from1" => &mut self.from1,
+            "irix" => &mut self.irix,
+            "detail" => &mut self.detail,
+            "freq" => &mut self.freq,
+            "temp" => &mut self.temp,
+            "net_fixed" => &mut self.net_fixed,
+            "mouse" => &mut self.mouse,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Boxes {
+    pub cpu: bool,
+    pub mem: bool,
+    pub net: bool,
+    pub gpu: bool,
+    pub hist: bool,
+}
+
+impl Default for Boxes {
+    fn default() -> Self {
+        Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true }
+    }
+}
+
+/// Layout presets (the toolbar's "preset N").
+pub const PRESETS: [(&str, Boxes); 4] = [
+    ("all", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true }),
+    ("cpu+mem", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false }),
+    ("proc only", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false }),
+    ("history+proc", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true }),
+];
+
+pub const INTERVALS: [u64; 6] = [100, 250, 500, 1000, 2000, 5000];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub interval_ms: u64,
+    pub range: RangeKind,
+    pub display: Display,
+    pub boxes: Boxes,
+    pub preset: usize,
+    pub cpu_style: CpuStyle,
+    pub screens: Vec<Screen>,
+    pub screen: usize,
+    pub sort: ColId,
+    pub invert: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            interval_ms: 1000,
+            range: RangeKind::H24,
+            display: Display::default(),
+            boxes: Boxes::default(),
+            preset: 0,
+            cpu_style: CpuStyle::Bar,
+            screens: default_screens(),
+            screen: 0,
+            sort: ColId::Cpu,
+            invert: false,
+        }
+    }
+}
+
+pub fn path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::store::home().join(".config"));
+    base.join("ashd-am/settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s: Settings = std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        s.fix();
+        s
+    }
+
+    /// Repair anything a hand edit could break.
+    pub fn fix(&mut self) {
+        if self.screens.is_empty() {
+            self.screens = default_screens();
+        }
+        for sc in &mut self.screens {
+            normalize(&mut sc.cols);
+        }
+        self.screen = self.screen.min(self.screens.len() - 1);
+        if !INTERVALS.contains(&self.interval_ms) {
+            self.interval_ms = 1000;
+        }
+        self.preset %= PRESETS.len();
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn cols(&self) -> &[ColId] {
+        &self.screens[self.screen.min(self.screens.len() - 1)].cols
+    }
+
+    pub fn interval_step(&mut self, dir: i32) {
+        let i = INTERVALS.iter().position(|v| *v == self.interval_ms).unwrap_or(3) as i32;
+        self.interval_ms = INTERVALS[(i + dir).clamp(0, INTERVALS.len() as i32 - 1) as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_repair() {
+        let mut s = Settings { interval_ms: 250, range: RangeKind::M5, ..Default::default() };
+        s.display.toggle("path");
+        s.screens[0].cols.retain(|c| *c != ColId::Cmd);
+        let j = s.to_json();
+        let mut back: Settings = serde_json::from_str(&j).unwrap();
+        back.fix();
+        assert_eq!(back.range, RangeKind::M5);
+        assert!(!back.display.path);
+        assert_eq!(*back.screens[0].cols.last().unwrap(), ColId::Cmd);
+        let mut bad: Settings = serde_json::from_str(r#"{"interval_ms": 7, "screens": [], "screen": 9}"#).unwrap();
+        bad.fix();
+        assert_eq!(bad.interval_ms, 1000);
+        assert_eq!(bad.screens.len(), 2);
+        assert_eq!(bad.screen, 1);
+    }
+
+    #[test]
+    fn ranges_and_intervals() {
+        assert_eq!(RangeKind::H24.wider(), RangeKind::D7);
+        assert_eq!(RangeKind::D7.wider(), RangeKind::D7);
+        assert_eq!(RangeKind::M5.narrower(), RangeKind::M5);
+        assert_eq!(RangeKind::H1.grid(), (120, 30.0));
+        let mut s = Settings::default();
+        s.interval_step(-1);
+        assert_eq!(s.interval_ms, 500);
+        s.interval_step(10);
+        assert_eq!(s.interval_ms, 5000);
+        for (id, _, _) in DISPLAY_OPTS {
+            let mut d = Display::default();
+            let before = d.get(id);
+            d.toggle(id);
+            assert_ne!(before, d.get(id), "{id}");
+        }
+    }
+}
