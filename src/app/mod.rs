@@ -1,0 +1,970 @@
+//! The window: one GPUI entity ([`AmApp`]) owning all UI state. Regions render from
+//! `region::render(app, &Moment, window, cx)`; key presses go through `keymap` into
+//! [`AmApp::apply`].
+
+mod charts;
+mod detail;
+mod kit;
+mod meters;
+mod overlays;
+mod paint;
+mod procs;
+mod top;
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::{Arc, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px};
+
+use crate::columns::{self, ColId};
+use crate::history::{History, ProcSeries, SysSeries, Window as TimeWindow};
+use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode, PromptKind};
+use crate::model::{Key, Kind, ProcRow, Snapshot, SysFrame};
+use crate::sampler::{self, Cmd};
+use crate::settings::{PRESETS, Settings};
+use crate::sys::act::{self, Outcome, Strace};
+use crate::sys::inspect::{self, Inspect};
+use crate::table::{self, Filter, VisRow};
+use crate::theme::{self, Theme, ThemeName};
+
+/// Everything the regions need about the moment on screen.
+pub struct Moment {
+    /// Newest data time.
+    pub now: f64,
+    pub win: TimeWindow,
+    /// Cursor time and bucket.
+    pub t: f64,
+    pub idx: usize,
+    pub live: bool,
+    pub mode: &'static str,
+    pub frame: SysFrame,
+    pub rows: Arc<Vec<ProcRow>>,
+    /// False when no per-process history reaches the cursor.
+    pub have_rows: bool,
+    pub snap: Option<Arc<Snapshot>>,
+    pub vis: Vec<VisRow>,
+    pub sel: Option<usize>,
+    pub series: Arc<SysSeries>,
+    /// Keys started / exiting near the cursor.
+    pub new_keys: HashSet<Key>,
+    pub old_keys: HashSet<Key>,
+}
+
+impl Moment {
+    pub fn sel_row(&self) -> Option<&ProcRow> {
+        self.sel.and_then(|i| self.vis.get(i)).map(|v| &self.rows[v.ix])
+    }
+    pub fn frac(&self) -> f32 {
+        if self.win.n > 1 { self.idx as f32 / (self.win.n - 1) as f32 } else { 1.0 }
+    }
+}
+
+/// (window, history version, keys, series)
+type PSeriesCache = (TimeWindow, u64, Vec<Key>, Arc<HashMap<Key, ProcSeries>>);
+
+type Probe = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+pub struct AmApp {
+    pub focus: FocusHandle,
+    pub hist: Arc<RwLock<History>>,
+    cmd: mpsc::Sender<Cmd>,
+    pub snap: Option<Arc<Snapshot>>,
+    frozen: Option<Arc<Snapshot>>,
+    pub s: Settings,
+    pub cursor: Option<f64>,
+    pub hover: Option<f64>,
+    pub paused: bool,
+    pub sel: Option<u32>,
+    pub tags: HashSet<u32>,
+    pub collapsed: HashSet<u32>,
+    pub follow: Option<u32>,
+    pub user: Option<u32>,
+    pub filter: String,
+    pub search: String,
+    pub prompt: Option<PromptKind>,
+    pub modal: Option<Modal>,
+    pub mi: usize,
+    pub sig: i32,
+    sig_buf: String,
+    pub setup_tab: usize,
+    pub setup_screen: usize,
+    pub dtab: DetailTab,
+    pub iface: usize,
+    pub toast: Option<(String, Instant)>,
+    pub scroll_top: usize,
+    pub body_rows: Rc<Cell<usize>>,
+    reveal: bool,
+    pub chart_probe: Probe,
+    pub slider_probe: Probe,
+    pub chart_w: Rc<Cell<f32>>,
+    dying: Vec<(Instant, ProcRow)>,
+    hist_rows: Option<(f64, u64, Arc<Vec<ProcRow>>)>,
+    series: Option<(TimeWindow, u64, Arc<SysSeries>)>,
+    pseries: Option<PSeriesCache>,
+    pub inspect: Option<Inspect>,
+    inspect_at: Option<(u32, Instant)>,
+    inspect_task: Option<Task<()>>,
+    pub strace: Option<Strace>,
+    pub strace_err: Option<String>,
+    strace_tx: mpsc::Sender<()>,
+    theme_forced: bool,
+    theme_seen: Option<(Option<SystemTime>, String)>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl AmApp {
+    pub fn new(theme_forced: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let s = Settings::load();
+        let hist = Arc::new(RwLock::new(History::new()));
+        let (tx, rx) = smol::channel::bounded::<Arc<Snapshot>>(2);
+        let cmd = sampler::spawn(hist.clone(), Some(tx), Duration::from_millis(s.interval_ms));
+        let _ = cmd.send(Cmd::Threads(!s.display.hide_threads));
+        let focus = cx.focus_handle();
+        focus.focus(window);
+
+        let mut tasks = Vec::new();
+        // live snapshots
+        tasks.push(cx.spawn(async move |this, cx| {
+            while let Ok(snap) = rx.recv().await {
+                if this.update(cx, |app, cx| app.on_snapshot(snap, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        // strace output, theme file, toasts: a light 250 ms tick
+        let (strace_tx, strace_rx) = mpsc::channel::<()>();
+        tasks.push(cx.spawn(async move |this, cx| {
+            let mut n = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                n = n.wrapping_add(1);
+                let mut strace_new = false;
+                while strace_rx.try_recv().is_ok() {
+                    strace_new = true;
+                }
+                let r = this.update(cx, |app, cx| {
+                    if strace_new {
+                        cx.notify();
+                    }
+                    if app.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_millis(2800)) {
+                        app.toast = None;
+                        cx.notify();
+                    }
+                    if !app.dying.is_empty() && app.dying.iter().any(|d| d.0.elapsed() > Duration::from_millis(2000)) {
+                        app.dying.retain(|d| d.0.elapsed() <= Duration::from_millis(2000));
+                        cx.notify();
+                    }
+                    if n.is_multiple_of(4) {
+                        app.check_theme(cx);
+                    }
+                });
+                if r.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        AmApp {
+            focus,
+            hist,
+            cmd,
+            snap: None,
+            frozen: None,
+            s,
+            cursor: None,
+            hover: None,
+            paused: false,
+            sel: None,
+            tags: HashSet::new(),
+            collapsed: HashSet::new(),
+            follow: None,
+            user: None,
+            filter: String::new(),
+            search: String::new(),
+            prompt: None,
+            modal: None,
+            mi: 0,
+            sig: 15,
+            sig_buf: String::new(),
+            setup_tab: 0,
+            setup_screen: 0,
+            dtab: DetailTab::Info,
+            iface: 0,
+            toast: None,
+            scroll_top: 0,
+            body_rows: Rc::new(Cell::new(20)),
+            reveal: true,
+            chart_probe: Rc::new(Cell::new(None)),
+            slider_probe: Rc::new(Cell::new(None)),
+            chart_w: Rc::new(Cell::new(1160.0)),
+            dying: Vec::new(),
+            hist_rows: None,
+            series: None,
+            pseries: None,
+            inspect: None,
+            inspect_at: None,
+            inspect_task: None,
+            strace: None,
+            strace_err: None,
+            strace_tx,
+            theme_forced,
+            theme_seen: None,
+            _tasks: tasks,
+        }
+    }
+
+    fn on_snapshot(&mut self, snap: Arc<Snapshot>, cx: &mut Context<Self>) {
+        if self.snap.as_ref().is_some_and(|p| p.seq >= snap.seq) {
+            return;
+        }
+        if let Some(prev) = &self.snap
+            && self.s.display.highlight
+        {
+            let alive: HashSet<(u32, Key)> = snap.procs.iter().map(|r| (r.pid, r.key)).collect();
+            for r in prev.procs.iter() {
+                if r.kind != Kind::Thread && !alive.contains(&(r.pid, r.key)) {
+                    let mut d = r.clone();
+                    d.cpu = 0.0;
+                    d.state = 'X';
+                    self.dying.push((Instant::now(), d));
+                }
+            }
+        }
+        if let Some(f) = self.follow
+            && !snap.procs.iter().any(|r| r.pid == f)
+        {
+            self.follow = None;
+            self.toast("followed process exited".into());
+        }
+        self.snap = Some(snap);
+        if let Some((pid, at)) = self.inspect_at
+            && at.elapsed() > Duration::from_secs(2)
+            && self.dtab != DetailTab::Info
+        {
+            self.load_inspect(pid, cx);
+        }
+        if !self.paused {
+            cx.notify();
+        }
+    }
+
+    fn check_theme(&mut self, cx: &mut Context<Self>) {
+        if self.theme_forced {
+            return;
+        }
+        let path = theme::state_file();
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if self.theme_seen.as_ref().is_some_and(|s| s.0 == mtime) {
+            return;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let changed = self.theme_seen.as_ref().is_none_or(|s| s.1 != text);
+        self.theme_seen = Some((mtime, text.clone()));
+        if changed
+            && let Some(name) = ThemeName::from_label(&text)
+            && theme::theme(cx).name != name
+        {
+            cx.set_global(Theme::resolved(name, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn set_theme(&mut self, name: ThemeName, cx: &mut Context<Self>) {
+        cx.set_global(Theme::resolved(name, cx));
+        // Picking one by hand wins over the shell's state file until it changes again.
+        self.theme_forced = false;
+        let path = theme::state_file();
+        self.theme_seen = Some((std::fs::metadata(&path).and_then(|m| m.modified()).ok(), std::fs::read_to_string(&path).unwrap_or_default()));
+        cx.notify();
+    }
+
+    pub fn toast(&mut self, text: String) {
+        self.toast = Some((text, Instant::now()));
+    }
+
+    fn save_settings(&self, cx: &mut Context<Self>) {
+        let json = self.s.to_json();
+        cx.background_spawn(async move {
+            let p = crate::settings::path();
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(p, json);
+        })
+        .detach();
+    }
+
+    // ── the moment on screen ──────────────────────────────────────────────
+
+    pub fn mode(&self) -> Mode {
+        if let Some(m) = self.modal {
+            Mode::Modal(m)
+        } else if let Some(p) = self.prompt {
+            Mode::Prompt(p)
+        } else {
+            Mode::Main
+        }
+    }
+
+    fn shown_snap(&self) -> Option<Arc<Snapshot>> {
+        if self.paused { self.frozen.clone().or_else(|| self.snap.clone()) } else { self.snap.clone() }
+    }
+
+    pub fn window_now(&self) -> TimeWindow {
+        let now = self.shown_snap().map(|s| s.t).unwrap_or_else(sampler::now_unix);
+        let (n, step) = self.s.range.grid();
+        TimeWindow::ending(now, n, step)
+    }
+
+    pub fn moment(&mut self) -> Moment {
+        let snap = self.shown_snap();
+        let now = snap.as_ref().map(|s| s.t).unwrap_or_else(sampler::now_unix);
+        let win = self.window_now();
+        let version = self.hist.read().map(|h| h.version).unwrap_or(0);
+
+        let series = match &self.series {
+            Some((w, v, s)) if *w == win && (*v == version || self.paused) => s.clone(),
+            _ => {
+                let s = Arc::new(self.hist.read().map(|h| h.sys_series(&win)).unwrap_or_default());
+                self.series = Some((win, version, s.clone()));
+                s
+            }
+        };
+
+        let pinned = self.hover.or(self.cursor);
+        let live = pinned.is_none();
+        let (t, idx) = match pinned {
+            Some(t) => {
+                let i = win.clamp_index(t);
+                (win.t_of(i).min(now), i)
+            }
+            None => (now, win.n - 1),
+        };
+        let mode = if self.hover.is_some() {
+            "preview"
+        } else if self.paused && self.cursor.is_none() {
+            "paused"
+        } else if live {
+            "live"
+        } else {
+            "history"
+        };
+
+        let mut have_rows = true;
+        let (frame, rows) = if live {
+            let frame = snap.as_ref().map(|s| s.frame.clone()).unwrap_or_default();
+            let mut rows = snap.as_ref().map(|s| s.procs.clone()).unwrap_or_default();
+            if !self.dying.is_empty() && !self.paused {
+                let mut v: Vec<ProcRow> = (*rows).clone();
+                let present: HashSet<u32> = v.iter().map(|r| r.pid).collect();
+                v.extend(self.dying.iter().filter(|d| !present.contains(&d.1.pid)).map(|d| d.1.clone()));
+                rows = Arc::new(v);
+            }
+            (frame, rows)
+        } else {
+            let h = self.hist.read();
+            let frame = h.as_ref().ok().and_then(|h| h.sys_at(t).cloned()).unwrap_or_default();
+            let rows = match &self.hist_rows {
+                Some((qt, v, r)) if *qt == t && *v == version => r.clone(),
+                _ => {
+                    let r = h.as_ref().ok().and_then(|h| h.rows_at(t)).map(|(_, r)| r);
+                    have_rows = r.is_some();
+                    let r = Arc::new(r.unwrap_or_default());
+                    drop(h);
+                    self.hist_rows = Some((t, version, r.clone()));
+                    r
+                }
+            };
+            if rows.is_empty() {
+                have_rows = false;
+            }
+            (frame, rows)
+        };
+
+        // new / exiting near the cursor
+        let (mut new_keys, mut old_keys) = (HashSet::new(), HashSet::new());
+        if self.s.display.highlight {
+            let hl = (win.step * (win.n as f64 / 40.0).round().max(1.0)).max(3.0);
+            for r in rows.iter() {
+                if r.state == 'X' {
+                    old_keys.insert(r.key);
+                } else if t - r.start_t >= 0.0 && t - r.start_t <= hl && r.kind != Kind::Thread {
+                    new_keys.insert(r.key);
+                }
+            }
+            if !live && let Ok(h) = self.hist.read() {
+                for r in rows.iter() {
+                    if let Some(m) = h.metas.get(&r.key)
+                        && !m.alive
+                        && m.last_t >= t
+                        && m.last_t - t <= hl
+                    {
+                        old_keys.insert(r.key);
+                    }
+                }
+            }
+        }
+
+        let opts = table::Opts {
+            tree: self.s.display.tree,
+            hide_kernel: self.s.display.hide_kernel,
+            hide_threads: self.s.display.hide_threads,
+            user: self.user,
+            sort: self.s.sort,
+            invert: self.s.invert,
+        };
+        let vis = table::build(&rows, &opts, &Filter::parse(&self.filter), &self.collapsed);
+        if let Some(f) = self.follow {
+            self.sel = Some(f);
+        }
+        let mut sel = self.sel.and_then(|p| vis.iter().position(|v| rows[v.ix].pid == p));
+        if sel.is_none() && !vis.is_empty() {
+            sel = Some(0);
+            self.sel = Some(rows[vis[0].ix].pid);
+        }
+        // keep the selection on screen after keyboard moves
+        let page = self.body_rows.get().max(1);
+        if let Some(si) = sel
+            && (self.reveal || self.follow.is_some())
+        {
+            if si < self.scroll_top {
+                self.scroll_top = si;
+            } else if si >= self.scroll_top + page {
+                self.scroll_top = si + 1 - page;
+            }
+            self.reveal = false;
+        }
+        self.scroll_top = self.scroll_top.min(vis.len().saturating_sub(page.min(vis.len())));
+
+        Moment { now, win, t, idx, live, mode, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys }
+    }
+
+    /// Bucketed series of `keys` over the moment's window (cached per window+version).
+    pub fn proc_series(&mut self, win: &TimeWindow, keys: &[Key]) -> Arc<HashMap<Key, ProcSeries>> {
+        let version = self.hist.read().map(|h| h.version).unwrap_or(0);
+        let mut want: Vec<Key> = keys.iter().copied().filter(|k| *k != 0).collect();
+        want.sort_unstable();
+        want.dedup();
+        if let Some((w, v, k, s)) = &self.pseries
+            && w == win
+            && (*v == version || self.paused)
+        {
+            if want.iter().all(|x| k.binary_search(x).is_ok()) {
+                return s.clone();
+            }
+            // several regions ask for different keys in one frame: keep the union
+            want.extend(k.iter().copied());
+            want.sort_unstable();
+            want.dedup();
+        }
+        let s = Arc::new(self.hist.read().map(|h| h.proc_series(win, &want)).unwrap_or_default());
+        self.pseries = Some((*win, version, want, s.clone()));
+        s
+    }
+
+    // ── keyboard ──────────────────────────────────────────────────────────
+
+    pub fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let press = keymap::from_gpui(&k.key, k.key_char.as_deref(), k.modifiers.shift, k.modifiers.control, k.modifiers.alt);
+        if let Some(a) = keymap::action(self.mode(), press) {
+            cx.stop_propagation();
+            self.apply(a, window, cx);
+        }
+    }
+
+    pub fn apply(&mut self, a: Action, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.moment();
+        self.apply_with(a, &m, window, cx);
+        cx.notify();
+    }
+
+    fn move_sel(&mut self, m: &Moment, to: isize) {
+        if m.vis.is_empty() {
+            return;
+        }
+        let j = to.clamp(0, m.vis.len() as isize - 1) as usize;
+        self.sel = Some(m.rows[m.vis[j].ix].pid);
+        self.follow = None;
+        self.reveal = true;
+    }
+
+    /// The tagged pids, or the selected process (threads act on their process).
+    pub fn targets(&self, m: &Moment) -> Vec<u32> {
+        if !self.tags.is_empty() {
+            let mut v: Vec<u32> = self.tags.iter().copied().collect();
+            v.sort_unstable();
+            return v;
+        }
+        m.sel_row().map(|r| vec![r.owner_pid()]).unwrap_or_default()
+    }
+
+    fn set_cursor_idx(&mut self, m: &Moment, idx: isize) {
+        if idx >= m.win.n as isize - 1 {
+            self.cursor = None;
+        } else {
+            self.cursor = Some(m.win.t_of(idx.max(0) as usize));
+        }
+        self.hover = None;
+    }
+
+    pub fn go_live(&mut self) {
+        self.cursor = None;
+        self.hover = None;
+        self.paused = false;
+        self.frozen = None;
+    }
+
+    fn apply_with(&mut self, a: Action, m: &Moment, window: &mut Window, cx: &mut Context<Self>) {
+        let si = m.sel.unwrap_or(0) as isize;
+        let cols: Vec<ColId> = self.s.cols().to_vec();
+        match a {
+            Action::MoveSel(d) => self.move_sel(m, si + d as isize),
+            Action::PageDown => self.move_sel(m, si + self.body_rows.get().max(2) as isize - 1),
+            Action::PageUp => self.move_sel(m, si - self.body_rows.get().max(2) as isize + 1),
+            Action::SelFirst => self.move_sel(m, 0),
+            Action::SelLast => self.move_sel(m, m.vis.len() as isize - 1),
+            Action::Cursor(d) => self.set_cursor_idx(m, m.idx as isize + d as isize),
+            Action::WiderRange => {
+                self.s.range = self.s.range.wider();
+                self.cursor = None;
+                self.save_settings(cx);
+            }
+            Action::NarrowerRange => {
+                self.s.range = self.s.range.narrower();
+                self.cursor = None;
+                self.save_settings(cx);
+            }
+            Action::Pause => {
+                self.paused = !self.paused;
+                self.cursor = None;
+                self.hover = None;
+                self.frozen = if self.paused { self.snap.clone() } else { None };
+            }
+            Action::Help => self.open_modal(Modal::Help),
+            Action::Setup => self.open_modal(Modal::Setup),
+            Action::SetupColors => {
+                self.open_modal(Modal::Setup);
+                self.setup_tab = 3;
+            }
+            Action::Search => {
+                self.prompt = Some(PromptKind::Search);
+                self.search.clear();
+            }
+            Action::Filter => self.prompt = Some(PromptKind::Filter),
+            Action::NextMatch => {
+                if let Some(j) = table::find(&m.rows, &m.vis, si as usize + 1, &self.search) {
+                    self.move_sel(m, j as isize);
+                }
+            }
+            Action::SortMenu => {
+                self.mi = cols.iter().position(|c| *c == self.s.sort).unwrap_or(0);
+                self.open_modal(Modal::Sort);
+            }
+            Action::UserMenu => {
+                self.mi = 0;
+                self.open_modal(Modal::User);
+            }
+            Action::Kill => {
+                self.sig = 15;
+                self.sig_buf.clear();
+                self.open_modal(Modal::Kill);
+            }
+            Action::Quit => cx.quit(),
+            Action::ToggleTree => self.toggle_display("tree", cx),
+            Action::ToggleThreads => {
+                self.toggle_display("hide_threads", cx);
+                let _ = self.cmd.send(Cmd::Threads(!self.s.display.hide_threads));
+            }
+            Action::ToggleKernel => self.toggle_display("hide_kernel", cx),
+            Action::TogglePath => self.toggle_display("path", cx),
+            Action::SortPrev | Action::SortNext => {
+                let i = cols.iter().position(|c| *c == self.s.sort).unwrap_or(0) as isize;
+                let j = if a == Action::SortPrev { i - 1 } else { i + 1 };
+                self.s.sort = cols[j.clamp(0, cols.len() as isize - 1) as usize];
+                self.save_settings(cx);
+            }
+            Action::SortBy(c) => {
+                self.s.sort = c;
+                self.s.invert = false;
+                self.save_settings(cx);
+            }
+            Action::Invert => {
+                self.s.invert = !self.s.invert;
+                self.save_settings(cx);
+            }
+            Action::Expand => {
+                if let Some(r) = m.sel_row() {
+                    self.collapsed.remove(&r.pid);
+                }
+            }
+            Action::Collapse => {
+                if let Some(r) = m.sel_row() {
+                    self.collapsed.insert(r.pid);
+                }
+            }
+            Action::ToggleAllFolds => {
+                if self.collapsed.is_empty() {
+                    self.collapsed = table::parents(&m.rows);
+                } else {
+                    self.collapsed.clear();
+                }
+            }
+            Action::ToggleBox(b) => {
+                let bx = &mut self.s.boxes;
+                match b {
+                    Box_::Cpu => bx.cpu = !bx.cpu,
+                    Box_::Mem => bx.mem = !bx.mem,
+                    Box_::Net => bx.net = !bx.net,
+                    Box_::Gpu => bx.gpu = !bx.gpu,
+                    Box_::Hist => bx.hist = !bx.hist,
+                }
+                self.save_settings(cx);
+            }
+            Action::IfacePrev => self.iface = self.iface.wrapping_sub(1),
+            Action::IfaceNext => self.iface = self.iface.wrapping_add(1),
+            Action::NextScreen | Action::PrevScreen => {
+                let n = self.s.screens.len();
+                self.s.screen = if a == Action::NextScreen { (self.s.screen + 1) % n } else { (self.s.screen + n - 1) % n };
+                self.save_settings(cx);
+            }
+            Action::ClearFilter => {
+                self.filter.clear();
+                self.search.clear();
+                self.hover = None;
+            }
+            Action::Tab(tab) => self.set_tab(tab, m, cx),
+            Action::Nice(d) => self.renice(m, d, cx),
+            Action::TagMove => {
+                if let Some(r) = m.sel_row() {
+                    let pid = r.owner_pid();
+                    if !self.tags.remove(&pid) {
+                        self.tags.insert(pid);
+                    }
+                    self.move_sel(m, si + 1);
+                }
+            }
+            Action::TagChildren => {
+                if let Some(r) = m.sel_row() {
+                    for p in table::with_descendants(&m.rows, r.owner_pid()) {
+                        self.tags.insert(p);
+                    }
+                }
+            }
+            Action::UntagAll => self.tags.clear(),
+            Action::Follow => {
+                self.follow = if self.follow.is_some() { None } else { m.sel_row().map(|r| r.pid) };
+            }
+            Action::PromptChar(c) => {
+                if self.prompt == Some(PromptKind::Filter) {
+                    self.filter.push(c);
+                } else {
+                    self.search.push(c);
+                    if let Some(j) = table::find(&m.rows, &m.vis, si as usize, &self.search) {
+                        self.move_sel(m, j as isize);
+                    }
+                }
+            }
+            Action::PromptBack => {
+                if self.prompt == Some(PromptKind::Filter) {
+                    self.filter.pop();
+                } else {
+                    self.search.pop();
+                }
+            }
+            Action::PromptDone => self.prompt = None,
+            Action::PromptCancel => {
+                if self.prompt == Some(PromptKind::Filter) {
+                    self.filter.clear();
+                } else {
+                    self.search.clear();
+                }
+                self.prompt = None;
+            }
+            Action::Close => self.modal = None,
+            Action::ModalMove(d) => match self.modal {
+                Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
+                Some(Modal::User) => self.mi = (self.mi as i32 + d).clamp(0, self.user_list(m).len() as i32 - 1).max(0) as usize,
+                Some(Modal::Sort) => self.mi = (self.mi as i32 + d).clamp(0, cols.len() as i32 - 1) as usize,
+                _ => {}
+            },
+            Action::ModalPick => match self.modal {
+                Some(Modal::Kill) => self.send_signal(m, self.sig, cx),
+                Some(Modal::User) => {
+                    let list = self.user_list(m);
+                    self.user = list.get(self.mi).and_then(|u| u.0);
+                    self.modal = None;
+                }
+                Some(Modal::Sort) => {
+                    self.s.sort = cols[self.mi.min(cols.len() - 1)];
+                    self.modal = None;
+                    self.save_settings(cx);
+                }
+                _ => {}
+            },
+            Action::SigDigit(d) => {
+                let (b, sig) = keymap::sig_after_digit(&self.sig_buf, d);
+                self.sig_buf = b;
+                if let Some(s) = sig {
+                    self.sig = s;
+                }
+            }
+            Action::SetupTab(d) => self.setup_tab = (self.setup_tab as i32 + d).rem_euclid(4) as usize,
+        }
+        let _ = window;
+    }
+
+    fn open_modal(&mut self, m: Modal) {
+        self.prompt = None;
+        self.modal = Some(m);
+    }
+
+    pub fn toggle_display(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.s.display.toggle(id);
+        if id == "hide_threads" {
+            let _ = self.cmd.send(Cmd::Threads(!self.s.display.hide_threads));
+        }
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn set_interval(&mut self, dir: i32, cx: &mut Context<Self>) {
+        self.s.interval_step(dir);
+        let _ = self.cmd.send(Cmd::Interval(Duration::from_millis(self.s.interval_ms)));
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn next_preset(&mut self, cx: &mut Context<Self>) {
+        self.s.preset = (self.s.preset + 1) % PRESETS.len();
+        self.s.boxes = PRESETS[self.s.preset].1;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn screens_changed(&mut self, cx: &mut Context<Self>) {
+        for sc in &mut self.s.screens {
+            columns::normalize(&mut sc.cols);
+        }
+        self.s.fix();
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// (uid or None for all, label, count) for the user dialog.
+    pub fn user_list(&self, m: &Moment) -> Vec<(Option<u32>, String, usize)> {
+        let mut by: HashMap<u32, (String, usize)> = HashMap::new();
+        for r in m.rows.iter().filter(|r| r.kind != Kind::Thread) {
+            let e = by.entry(r.uid).or_insert_with(|| (r.user.to_string(), 0));
+            e.1 += 1;
+        }
+        let mut v: Vec<(Option<u32>, String, usize)> = by.into_iter().map(|(u, (n, c))| (Some(u), n, c)).collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+        let total = m.rows.iter().filter(|r| r.kind != Kind::Thread).count();
+        v.insert(0, (None, "all users".into(), total));
+        v
+    }
+
+    // ── acting on processes ───────────────────────────────────────────────
+
+    fn finish(&mut self, what: String, outcome: Outcome, cx: &mut Context<Self>) {
+        match outcome {
+            Outcome::Done => self.toast(what),
+            Outcome::Gone => self.toast("no such process".into()),
+            Outcome::Failed(e) => self.toast(format!("{what}: {e}")),
+            Outcome::Denied(cmd) => {
+                let shown = format!("pkexec {}", cmd.join(" "));
+                self.toast(shown.clone());
+                let task = cx.background_spawn(async move { act::pkexec(&cmd) });
+                cx.spawn(async move |this, cx| {
+                    let r = task.await;
+                    this.update(cx, |app, cx| {
+                        app.toast(match r {
+                            Ok(()) => format!("{shown} · done"),
+                            Err(e) => format!("{shown} · {e}"),
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn renice(&mut self, m: &Moment, d: i32, cx: &mut Context<Self>) {
+        let ts = self.targets(m);
+        let Some(first) = ts.first().copied() else { return };
+        let cur = m.rows.iter().find(|r| r.pid == first).map(|r| r.nice).unwrap_or(0);
+        let nice = (cur + d).clamp(-20, 19);
+        let mut denied: Vec<u32> = Vec::new();
+        let mut last = Outcome::Done;
+        for pid in &ts {
+            match act::renice(*pid, nice) {
+                Outcome::Denied(_) => denied.push(*pid),
+                o @ (Outcome::Gone | Outcome::Failed(_)) => last = o,
+                Outcome::Done => {}
+            }
+        }
+        let list: Vec<String> = ts.iter().map(|p| p.to_string()).collect();
+        let what = format!("renice -n {nice} -p {}", list.join(" "));
+        if !denied.is_empty() {
+            let mut cmd = vec!["renice".to_string(), "-n".into(), nice.to_string(), "-p".into()];
+            cmd.extend(denied.iter().map(|p| p.to_string()));
+            self.finish(what, Outcome::Denied(cmd), cx);
+        } else {
+            self.finish(what, last, cx);
+        }
+    }
+
+    pub fn send_signal(&mut self, m: &Moment, sig: i32, cx: &mut Context<Self>) {
+        let ts = self.targets(m);
+        let name = act::signal_name(sig);
+        let mut ok = Vec::new();
+        let mut gone = Vec::new();
+        let mut kernel = false;
+        let mut denied = Vec::new();
+        for pid in &ts {
+            if m.rows.iter().any(|r| r.pid == *pid && r.kind == Kind::Kernel) {
+                kernel = true;
+                continue;
+            }
+            match act::kill(*pid, sig) {
+                Outcome::Done => ok.push(pid.to_string()),
+                Outcome::Gone => gone.push(pid.to_string()),
+                Outcome::Denied(_) => denied.push(pid.to_string()),
+                Outcome::Failed(e) => self.toast(format!("kill {pid}: {e}")),
+            }
+        }
+        self.modal = None;
+        self.tags.clear();
+        self.go_live();
+        if !denied.is_empty() {
+            let mut cmd = vec!["kill".to_string(), format!("-{name}")];
+            cmd.extend(denied.iter().cloned());
+            self.finish(format!("kill -{name} {}", denied.join(" ")), Outcome::Denied(cmd), cx);
+        } else if !gone.is_empty() {
+            self.toast(format!(
+                "no such process: {}{}",
+                gone.join(", "),
+                if ok.is_empty() { String::new() } else { format!(" · sent SIG{name} to {}", ok.join(", ")) }
+            ));
+        } else if kernel && ok.is_empty() {
+            self.toast("kernel threads ignore signals".into());
+        } else if !ok.is_empty() {
+            self.toast(format!("kill -{name} {}", ok.join(" ")));
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: DetailTab, m: &Moment, cx: &mut Context<Self>) {
+        self.dtab = tab;
+        if let Some(r) = m.sel_row() {
+            let pid = r.owner_pid();
+            if tab != DetailTab::Info {
+                self.load_inspect(pid, cx);
+            }
+            if tab == DetailTab::Trace && self.strace.as_ref().is_none_or(|s| s.pid != pid) {
+                self.attach_strace(pid, false);
+            }
+        }
+    }
+
+    pub fn load_inspect(&mut self, pid: u32, cx: &mut Context<Self>) {
+        let nice = self.snap.as_ref().and_then(|s| s.procs.iter().find(|r| r.pid == pid).map(|r| r.nice)).unwrap_or(0);
+        self.inspect_at = Some((pid, Instant::now()));
+        let task = cx.background_spawn(async move { inspect::inspect(pid, nice) });
+        self.inspect_task = Some(cx.spawn(async move |this, cx| {
+            let r = task.await;
+            this.update(cx, |app, cx| {
+                if app.inspect_at.is_some_and(|(p, _)| p == r.pid) {
+                    app.inspect = Some(r);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    pub fn attach_strace(&mut self, pid: u32, privileged: bool) {
+        self.detach_strace();
+        match Strace::attach(pid, privileged, self.strace_tx.clone()) {
+            Ok(s) => {
+                self.strace = Some(s);
+                self.strace_err = None;
+            }
+            Err(e) => self.strace_err = Some(e),
+        }
+    }
+
+    pub fn detach_strace(&mut self) {
+        if let Some(mut s) = self.strace.take() {
+            s.detach();
+        }
+    }
+
+    pub fn select_pid(&mut self, pid: u32, cx: &mut Context<Self>) {
+        self.sel = Some(pid);
+        self.follow = None;
+        if self.dtab != DetailTab::Info && self.inspect.as_ref().is_none_or(|i| i.pid != pid) {
+            self.load_inspect(pid, cx);
+        }
+        cx.notify();
+    }
+}
+
+impl Render for AmApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::theme(cx).clone();
+        let m = self.moment();
+        // detail data follows the selection
+        if let Some(r) = m.sel_row() {
+            let pid = r.owner_pid();
+            if self.dtab != DetailTab::Info && self.inspect_at.is_none_or(|(p, _)| p != pid) {
+                self.load_inspect(pid, cx);
+            }
+        }
+        let boxes = self.s.boxes;
+        div()
+            .id("ashd-am")
+            .key_context("AshdAm")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, _| this.focus.focus(window)))
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(t.surface)
+            .text_color(t.fg)
+            .font_family(t.font_sans.clone())
+            .overflow_hidden()
+            .child(top::title_bar(self, &m, cx))
+            .child(top::toolbar(self, &m, cx))
+            .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu, |d| d.child(meters::render(self, &m, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .mt(px(8.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .when(boxes.hist, |d| d.child(charts::render(self, &m, window, cx)))
+                            .child(procs::render(self, &m, window, cx)),
+                    )
+                    .child(detail::render(self, &m, cx)),
+            )
+            .child(overlays::bottom_bar(self, &m, cx))
+            .children(overlays::toast(self, cx))
+            .children(overlays::modal(self, &m, cx))
+    }
+}
