@@ -229,6 +229,7 @@ fn net(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
     let row = |arrow: &str, v: f32, pk: f32, tot: f64| {
         div()
             .flex()
+            .flex_none()
             .items_end()
             .gap(px(8.))
             .child(mono(arrow.to_string(), 11., cx).text_color(t.fg_muted).w(px(10.)))
@@ -251,16 +252,18 @@ fn net(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
                 }))),
         )
         .child(
-            div().flex().justify_between().font_family(t.font_mono.clone()).text_size(px(10.)).text_color(t.fg_muted).child(ifc.addr.clone()).child(format!(
+            div().flex().flex_none().justify_between().font_family(t.font_mono.clone()).text_size(px(10.)).text_color(t.fg_muted).child(ifc.addr.clone()).child(format!(
                 "{} · {}",
                 ifc.link,
                 if app.s.display.net_fixed { "scale 1 Gb/s" } else { "auto scale" }
             )),
         )
+        // Six rows in a 172px strip: tighter gaps, and the charts take what the text leaves.
+        .gap(px(4.))
         .child(row("↓", point.down, pk_d, point.rx_total))
-        .child(paint::sparkline(down, scale, 26., t.fg, 1.2, cursor))
+        .child(paint::sparkline_fill(down, scale, 8., t.fg, 1.2, cursor))
         .child(row("↑", point.up, pk_u, point.tx_total))
-        .child(paint::sparkline(up, scale, 26., t.fg_muted, 1.2, cursor))
+        .child(paint::sparkline_fill(up, scale, 8., t.fg_muted, 1.2, cursor))
 }
 
 fn gpu(m: &Moment, cx: &Context<AmApp>) -> Div {

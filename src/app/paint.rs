@@ -122,15 +122,28 @@ pub fn frac_x(cell: &Rc<Cell<Option<Bounds<Pixels>>>>, x: Pixels) -> Option<f32>
 
 /// A simple sparkline element of fixed height: `series` scaled to `max`, accent at `cursor`.
 pub fn sparkline(vals: Vec<f32>, max: f32, h: f32, color: Hsla, width: f32, cursor: Option<(f32, Hsla)>) -> impl IntoElement {
+    sparkline_canvas(vals, max, color, width, cursor).w_full().h(px(h)).flex_none()
+}
+
+/// A sparkline that takes whatever height its flex column leaves (at least `min_h`), so a
+/// box that is too short shrinks the chart instead of the chart painting over the text.
+pub fn sparkline_fill(vals: Vec<f32>, max: f32, min_h: f32, color: Hsla, width: f32, cursor: Option<(f32, Hsla)>) -> impl IntoElement {
+    sparkline_canvas(vals, max, color, width, cursor).w_full().flex_1().min_h(px(min_h))
+}
+
+/// The plot is laid out from the canvas's real bounds, never from a requested height.
+fn sparkline_canvas(vals: Vec<f32>, max: f32, color: Hsla, width: f32, cursor: Option<(f32, Hsla)>) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
+            let h = f32::from(b.size.height);
+            if h < 3.0 {
+                return;
+            }
             line(window, &b, &vals, max, Plot { top: 1.0, height: h - 2.0 }, color, width);
             if let Some((f, c)) = cursor {
                 vline(window, &b, f, c);
             }
         },
     )
-    .w_full()
-    .h(px(h))
 }

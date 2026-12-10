@@ -67,7 +67,10 @@ fn main() {
                 window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| app::AmApp::new(forced.is_some(), window, cx)),
+            move |window, cx| {
+                window.set_window_title("Activity Monitor");
+                cx.new(|cx| app::AmApp::new(forced.is_some(), window, cx))
+            },
         )
         .expect("open window");
         cx.on_window_closed(|cx| {
