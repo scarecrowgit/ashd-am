@@ -96,6 +96,8 @@ pub struct AmApp {
     pub toast: Option<(String, Instant)>,
     pub scroll_top: usize,
     pub body_rows: Rc<Cell<usize>>,
+    /// Width of the process table (measured while painting; 0 until then).
+    pub table_w: Rc<Cell<f32>>,
     reveal: bool,
     pub chart_probe: Probe,
     pub slider_probe: Probe,
@@ -196,6 +198,7 @@ impl AmApp {
             toast: None,
             scroll_top: 0,
             body_rows: Rc::new(Cell::new(20)),
+            table_w: Rc::new(Cell::new(0.)),
             reveal: true,
             chart_probe: Rc::new(Cell::new(None)),
             slider_probe: Rc::new(Cell::new(None)),

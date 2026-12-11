@@ -158,8 +158,73 @@ pub fn normalize(cols: &mut Vec<ColId>) {
     cols.push(ColId::Cmd);
 }
 
+/// The least important columns first: what [`fit`] drops when the table is too narrow.
+const DROP_ORDER: [ColId; 22] = [
+    ColId::Pri,
+    ColId::Ni,
+    ColId::Ppid,
+    ColId::Shr,
+    ColId::Virt,
+    ColId::Thr,
+    ColId::Start,
+    ColId::Iop,
+    ColId::IoWait,
+    ColId::IoRead,
+    ColId::IoWrite,
+    ColId::Net,
+    ColId::Gpu,
+    ColId::Graph,
+    ColId::Time,
+    ColId::S,
+    ColId::IoRate,
+    ColId::User,
+    ColId::Res,
+    ColId::Mem,
+    ColId::Cpu,
+    ColId::Pid,
+];
+
+/// Room the Command column keeps when the table is narrow.
+pub const CMD_MIN: f32 = 160.;
+
+/// The columns of `cols` that fit `avail` px of row (the row's own padding, `per_col` px of
+/// gap per column and `CMD_MIN` for Command included), dropping the least important ones
+/// first. `avail <= 0` (not measured yet) keeps them all.
+pub fn fit(cols: &[ColId], avail: f32, fixed: f32, per_col: f32) -> Vec<ColId> {
+    let mut out = cols.to_vec();
+    if avail <= 0. {
+        return out;
+    }
+    let need = |v: &[ColId]| {
+        fixed + v.iter().map(|c| { let w = c.def().width; (if w > 0. { w } else { CMD_MIN }) + per_col }).sum::<f32>()
+    };
+    for drop in DROP_ORDER {
+        if need(&out) <= avail {
+            break;
+        }
+        out.retain(|c| *c != drop);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn narrow_tables_drop_the_least_important_columns_first() {
+        use ColId::*;
+        let main = vec![Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd];
+        assert_eq!(fit(&main, 0., 24., 10.), main, "not measured: all");
+        assert_eq!(fit(&main, 5000., 24., 10.), main, "wide: all");
+        // ~ the table beside an open detail panel: PRI NI SHR VIRT go, Command keeps its room
+        let v = fit(&main, 600., 24., 10.);
+        assert!(v.contains(&Cmd) && v.contains(&Cpu) && v.contains(&Pid));
+        assert!(!v.contains(&Pri) && !v.contains(&Ni));
+        let w: f32 = 24. + v.iter().map(|c| if *c == Cmd { CMD_MIN } else { c.def().width } + 10.).sum::<f32>();
+        assert!(w <= 600.);
+        // never drops Command
+        assert_eq!(fit(&main, 10., 24., 10.), vec![Cmd]);
+    }
     use super::*;
 
     #[test]

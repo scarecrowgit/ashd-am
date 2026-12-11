@@ -44,7 +44,8 @@ fn chip(id: &'static str, key: &str, text: String, on: bool, cx: &Context<AmApp>
 
 pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    let cols: Vec<ColId> = app.s.cols().to_vec();
+    // Row chrome: 2 px selection bar, 8 px spacer, 14 px right padding; 10 px gap per column.
+    let cols: Vec<ColId> = crate::columns::fit(app.s.cols(), app.table_w.get(), 24., 10.);
     let o = app.s.display.clone();
     let ncpu = m.snap.as_ref().map(|s| s.machine.ncpu).unwrap_or(1).max(1) as f32;
     let me = m.snap.as_ref().map(|s| s.machine.me_uid);
@@ -138,6 +139,8 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
         .gap(px(10.))
         .h(px(24.))
         .flex_none()
+        .min_w_0()
+        .overflow_hidden()
         .pr(px(14.))
         .border_b_1()
         .border_color(t.line)
@@ -322,7 +325,34 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
         .child("click row to select · double-click opens info · click ├─ to fold");
 
     let _ = (Modal::Kill, PromptKind::Search);
-    div().flex_1().min_h_0().flex().flex_col().child(tabs_row).child(header).child(body).child(legend).into_any_element()
+    let width = app.table_w.clone();
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .child(
+            // the table's width, for `columns::fit` on the next frame
+            canvas(
+                move |b, window, _| {
+                    let w = f32::from(b.size.width);
+                    if (width.get() - w).abs() > 0.5 {
+                        width.set(w);
+                        window.refresh();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(tabs_row)
+        .child(header)
+        .child(body)
+        .child(legend)
+        .into_any_element()
 }
 
 fn big(kb: f64, large: bool, t: &crate::theme::Theme) -> (Hsla, FontWeight) {
