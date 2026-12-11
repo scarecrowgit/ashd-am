@@ -336,7 +336,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("↑ ↓ PgUp PgDn Home End", "select process"),
             ("← →  ⇧← ⇧→", "move time cursor (×10)"),
             ("{ }", "wider / narrower range"),
-            ("Esc", "clear filter / search"),
+            ("Esc", "clear the search"),
             ("Tab ⇧Tab", "next / previous screen"),
         ],
     ),
@@ -357,7 +357,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         "Sorting",
         &[("F6 < > , .", "pick sort column"), ("P M T", "cpu / memory / time"), ("I r", "invert order"), ("click header", "sort, click again inverts")],
     ),
-    ("Find", &[("F3 /", "search (moves selection)"), ("F3 n", "next match"), ("F4 \\ f", "filter (hides others)"), ("!regex", "regex filter (btop)")]),
+    ("Find", &[("F3 / F4 \\ f", "search: shows only matching processes"), ("!regex", "regex search (btop)"), ("Esc", "clear the search")]),
     (
         "Act",
         &[

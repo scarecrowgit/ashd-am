@@ -107,9 +107,9 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
                 "c-filter",
                 "\\",
                 if app.filter.is_empty() {
-                    "filter".into()
+                    "search".into()
                 } else {
-                    format!("{}{}", if filter.is_regex() { "regex: " } else { "filter: " }, app.filter.trim_start_matches('!'))
+                    format!("{}{}", if filter.is_regex() { "regex: " } else { "search: " }, app.filter.trim_start_matches('!'))
                 },
                 !app.filter.is_empty(),
                 cx,

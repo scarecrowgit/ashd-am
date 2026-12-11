@@ -550,10 +550,9 @@ impl AmApp {
                 self.open_modal(Modal::Setup);
                 self.setup_tab = 3;
             }
-            Action::Search => {
-                self.prompt = Some(PromptKind::Search);
-                self.search.clear();
-            }
+            // Search narrows the table to the matching processes (like a GUI search box),
+            // the same as the filter; `n` / NextMatch still walks matches of `search`.
+            Action::Search => self.prompt = Some(PromptKind::Filter),
             Action::Filter => self.prompt = Some(PromptKind::Filter),
             Action::NextMatch => {
                 if let Some(j) = table::find(&m.rows, &m.vis, si as usize + 1, &self.search) {

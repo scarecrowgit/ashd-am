@@ -15,12 +15,12 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
     let t = theme(cx).clone();
     if let Some(kind) = app.prompt {
         let (lab, text) = match kind {
-            PromptKind::Filter => ("Filter:", app.filter.clone()),
+            PromptKind::Filter => ("Search:", app.filter.clone()),
             PromptKind::Search => ("Search:", app.search.clone()),
         };
         let found = kind == PromptKind::Filter || app.search.is_empty() || crate::table::find(&m.rows, &m.vis, 0, &app.search).is_some();
         let hint = match kind {
-            PromptKind::Filter => "start with ! for regex · Enter keep · Esc clear",
+            PromptKind::Filter => "shows only matching processes · ! for regex · Enter keep · Esc clear",
             PromptKind::Search if found => "F3 next · Enter done · Esc cancel",
             PromptKind::Search => "not found · Esc cancel",
         };

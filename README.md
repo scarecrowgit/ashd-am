@@ -14,7 +14,7 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   step, `{` `}` for the range (5 min, 1 h, 24 h, 7 days). The table, meters and detail panel
   all show that moment
 - process table: tree or list, folding, threads, kernel threads, every htop sort key, search
-  (`F3` `/` `n`), filter (`F4` `\` `f`, `!regex`), tags, follow, pause, one user, screens with
+  that narrows the table to the matches (`F3` `/` `F4` `\` `f`, `!regex`), tags, follow, pause, one user, screens with
   their own columns (`Tab`)
 - detail panel: cpu / memory over the range, state, parent, open files, environment,
   `strace -p`, file locks, cpu affinity, i/o priority
