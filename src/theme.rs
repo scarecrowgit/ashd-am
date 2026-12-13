@@ -15,11 +15,11 @@ pub enum ThemeName {
     Ink,
     Midnight,
     Moss,
-    Dusk,
+    Lumen,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Dusk];
+    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Lumen];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -27,7 +27,7 @@ impl ThemeName {
             Self::Ink => "ink",
             Self::Midnight => "midnight",
             Self::Moss => "moss",
-            Self::Dusk => "dusk",
+            Self::Lumen => "lumen",
         }
     }
 
@@ -37,7 +37,7 @@ impl ThemeName {
             Self::Ink => "Ink",
             Self::Midnight => "Midnight",
             Self::Moss => "Moss",
-            Self::Dusk => "Dusk",
+            Self::Lumen => "Lumen",
         }
     }
 
@@ -233,7 +233,10 @@ mod tests {
             assert_ne!(p.bg, 0xff00ff, "{t:?}");
             assert_ne!(p.accent, 0xff00ff, "{t:?}");
         }
-        assert_eq!(palette(ThemeName::Dusk).radius, [12.0, 8.0, 6.0]);
+        let lumen = palette(ThemeName::Lumen);
+        assert_eq!((lumen.radius, lumen.accent, lumen.bg), ([0.0, 0.0, 0.0], 0xFFFFFF, 0x0A0A0A));
+        assert_eq!(ThemeName::from_label("lumen"), Some(ThemeName::Lumen));
+        assert_eq!(ThemeName::from_label("dusk"), None);
         assert_eq!(ThemeName::from_label(" Moss\n"), Some(ThemeName::Moss));
     }
 }

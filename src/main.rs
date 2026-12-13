@@ -18,7 +18,7 @@ use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px
 
 use crate::theme::{Theme, ThemeName};
 
-const USAGE: &str = "usage: ashd-am [--theme ash|ink|midnight|moss|dusk] [--record]
+const USAGE: &str = "usage: ashd-am [--theme ash|ink|midnight|moss|lumen] [--record]
 
   --theme NAME   fixed theme (default: follow $XDG_STATE_HOME/ashd/theme)
   --record       no window: only sample and keep the on-disk history
