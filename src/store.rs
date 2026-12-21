@@ -3,9 +3,16 @@
 //! - `sys-10s.jsonl` — one [`SysFrame`] every 10 s, trimmed to the last 24 h
 //! - `sys-5m.jsonl`  — 5-minute rollups of what aged out of the 10 s log, 7 days
 //! - `events.jsonl`  — the event lane, 7 days
+//! - `power.jsonl`   — battery samples ([`PowerFrame`]), 8 days; only on a machine with a
+//!   battery. Added later than the others: a store without it simply has no battery history,
+//!   and the sys / event lines did not change.
 //!
-//! Only one process writes (an `flock` on `lock`); a second instance reads and does not
-//! persist. Appends are a line each; trimming rewrites a file through a temp + rename.
+//! Only one process writes the sys / event files (an `flock` on `lock`); a second instance
+//! reads and does not persist. `power.jsonl` has its own lock (`power.lock`) because the
+//! light recorder (`--record-power`) writes it alone: whoever holds `power.lock` appends,
+//! the other keeps its samples in memory and retries the lock, so nothing is written twice
+//! and the recorder takes over when the app quits (and back). Appends are a line each;
+//! trimming rewrites a file through a temp + rename.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -15,8 +22,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::history::{DAY, WEEK};
-use crate::model::{Event, SysFrame};
+use crate::history::{DAY, POWER_SPAN, WEEK};
+use crate::model::{Event, PowerFrame, SysFrame};
 
 pub fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".local/state"));
@@ -35,18 +42,46 @@ pub struct Store {
 pub const SYS10: &str = "sys-10s.jsonl";
 pub const SYS5M: &str = "sys-5m.jsonl";
 pub const EVENTS: &str = "events.jsonl";
+pub const POWER: &str = "power.jsonl";
+
+fn lock_file(dir: &Path, name: &str) -> Option<File> {
+    fs::create_dir_all(dir).ok()?;
+    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(name)).ok()?;
+    // SAFETY: plain flock on a descriptor we own.
+    let r = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    (r == 0).then_some(lock)
+}
+
+/// The writer of `power.jsonl` (holds `power.lock`).
+pub struct PowerStore {
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl PowerStore {
+    /// None while another process (app or recorder) writes the power samples.
+    pub fn open(dir: &Path) -> Option<PowerStore> {
+        Some(PowerStore { dir: dir.to_path_buf(), _lock: lock_file(dir, "power.lock")? })
+    }
+
+    pub fn append(&self, f: &PowerFrame) {
+        append(&self.dir.join(POWER), f);
+    }
+
+    pub fn trim(&self, now: f64) {
+        trim_file::<PowerFrame>(&self.dir.join(POWER), now - POWER_SPAN, |f| f.t);
+    }
+}
+
+/// The power samples on disk (works without the lock).
+pub fn load_power(dir: &Path) -> Vec<PowerFrame> {
+    read_lines(&dir.join(POWER))
+}
 
 impl Store {
     /// The writer, or None when another instance holds the lock (or the dir is unusable).
     pub fn open(dir: &Path) -> Option<Store> {
-        fs::create_dir_all(dir).ok()?;
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock")).ok()?;
-        // SAFETY: plain flock on a descriptor we own.
-        let r = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if r != 0 {
-            return None;
-        }
-        Some(Store { dir: dir.to_path_buf(), _lock: lock })
+        Some(Store { dir: dir.to_path_buf(), _lock: lock_file(dir, "lock")? })
     }
 
     pub fn append_sys10(&self, f: &SysFrame) {
@@ -142,6 +177,43 @@ mod tests {
         assert_eq!((b.len(), c.len()), (1, 1));
         drop(s);
         assert!(Store::open(&d).is_some(), "lock released on drop");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn old_store_without_power_still_loads() {
+        let d = tmpdir("old");
+        fs::create_dir_all(&d).unwrap();
+        // a 10 s line as written before battery support (and before several optional fields)
+        fs::write(d.join(SYS10), "{\"t\":1797500000.0,\"cpu\":12.5,\"mem\":7.25,\"net\":[{\"i\":\"enp5s0\",\"d\":0.1,\"u\":0.0,\"rx\":1.0,\"tx\":2.0}]}\n")
+            .unwrap();
+        fs::write(d.join(EVENTS), "{\"t\":1797500001.0,\"kind\":\"Info\",\"text\":\"resume from suspend\"}\n").unwrap();
+        let (a, b, c) = load(&d);
+        assert_eq!((a.len(), b.len(), c.len()), (1, 0, 1));
+        assert_eq!(a[0].cpu, 12.5);
+        assert!(load_power(&d).is_empty(), "no power.jsonl: no battery history, no error");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn power_file_lock_and_minimal_lines() {
+        let d = tmpdir("power");
+        let p = PowerStore::open(&d).expect("power writer");
+        assert!(PowerStore::open(&d).is_none(), "one power writer at a time");
+        let s = Store::open(&d).expect("the sys lock is separate");
+        p.append(&PowerFrame { t: 5.0, up: 1.0, level: 47.0, watts: Some(6.2), screen: Some(true), ..Default::default() });
+        // a line with only the required fields (a desktop never writes one, a laptop may lack many)
+        let mut f = OpenOptions::new().append(true).open(d.join(POWER)).unwrap();
+        f.write_all(b"{\"t\":6.0,\"up\":2.0,\"sl\":0.0,\"l\":46.0,\"s\":\"d\"}\n").unwrap();
+        let v = load_power(&d);
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].watts, v[0].screen), (Some(6.2), Some(true)));
+        assert_eq!((v[1].watts, v[1].status), (None, crate::model::BatStatus::Discharging));
+        p.trim(POWER_SPAN + 5.5);
+        assert_eq!(load_power(&d).len(), 1);
+        drop(p);
+        assert!(PowerStore::open(&d).is_some(), "the recorder takes over when the app quits");
+        drop(s);
         let _ = fs::remove_dir_all(&d);
     }
 }

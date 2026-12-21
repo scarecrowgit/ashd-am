@@ -274,6 +274,124 @@ impl SysFrame {
     }
 }
 
+/// What the battery says it is doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatStatus {
+    #[serde(rename = "c")]
+    Charging,
+    #[serde(rename = "d")]
+    Discharging,
+    #[serde(rename = "f")]
+    Full,
+    /// On the charger but not charging ("Not charging" with mains online: a charge limit).
+    #[serde(rename = "n")]
+    Held,
+    #[default]
+    #[serde(rename = "u")]
+    Unknown,
+}
+
+/// The system battery as read live (static facts included; not stored in history).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatteryInfo {
+    /// sysfs name (`BAT1`).
+    pub name: String,
+    /// 0..=100.
+    pub level: f32,
+    pub status: BatStatus,
+    /// |power| out of (discharging) or into (charging) the battery, W.
+    pub watts: Option<f32>,
+    /// Energy now / full / design, Wh.
+    pub energy: Option<f32>,
+    pub full: Option<f32>,
+    pub design: Option<f32>,
+    pub cycles: Option<u32>,
+    /// V
+    pub volts: Option<f32>,
+    /// A Mains supply exists and is online (`None`: no mains supply reported).
+    pub ac: Option<bool>,
+}
+
+impl BatteryInfo {
+    /// Full capacity against the design capacity, %.
+    pub fn health(&self) -> Option<f32> {
+        let (f, d) = (self.full?, self.design?);
+        (f > 0.0 && d > 0.0).then(|| f / d * 100.0)
+    }
+}
+
+/// RAPL averages from the root helper (`/run/ashd-power/rapl.json`), W.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rapl {
+    pub t_ms: u64,
+    /// The whole CPU package (cores + integrated GPU + rest of the SoC).
+    pub package: f32,
+    pub cores: f32,
+    pub gpu: f32,
+    /// Platform total where the firmware has it. Reads about half the battery's draw on the
+    /// Surface Laptop 4, so it is never shown as the machine's total.
+    pub psys: Option<f32>,
+}
+
+/// One power sample: battery, mains, panel, RAPL and the clocks that tell sleep from a
+/// missing sample. The unit of `power.jsonl`, written by the app and by `--record-power`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PowerFrame {
+    /// Unix time (wall clock; may jump).
+    pub t: f64,
+    /// CLOCK_BOOTTIME, s: elapsed since boot including suspend (never jumps; resets on boot).
+    #[serde(rename = "up")]
+    pub up: f64,
+    /// CLOCK_BOOTTIME − CLOCK_MONOTONIC, s: time spent suspended since boot.
+    #[serde(rename = "sl")]
+    pub slept: f64,
+    /// %
+    #[serde(rename = "l")]
+    pub level: f32,
+    #[serde(rename = "s")]
+    pub status: BatStatus,
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    pub watts: Option<f32>,
+    #[serde(rename = "e", default, skip_serializing_if = "Option::is_none")]
+    pub energy: Option<f32>,
+    #[serde(rename = "ef", default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ac: Option<bool>,
+    /// Internal panel on (`None`: no internal panel found, unknown).
+    #[serde(rename = "scr", default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<bool>,
+    /// RAPL package / cores / GPU, W (only when the helper's file is fresh).
+    #[serde(rename = "pk", default, skip_serializing_if = "Option::is_none")]
+    pub pkg_w: Option<f32>,
+    #[serde(rename = "co", default, skip_serializing_if = "Option::is_none")]
+    pub cores_w: Option<f32>,
+    #[serde(rename = "gp", default, skip_serializing_if = "Option::is_none")]
+    pub gpu_w: Option<f32>,
+}
+
+impl PowerFrame {
+    /// On the charger: mains online, or (no mains supply reported) the battery says so.
+    pub fn plugged(&self) -> bool {
+        self.ac.unwrap_or(matches!(self.status, BatStatus::Charging | BatStatus::Full | BatStatus::Held))
+    }
+    pub fn discharging(&self) -> bool {
+        self.status == BatStatus::Discharging
+    }
+    /// The whole machine's draw: the battery's watts while it discharges, else unknown.
+    pub fn draw(&self) -> Option<f32> {
+        if self.discharging() { self.watts } else { None }
+    }
+    /// Watts going into the battery while charging.
+    pub fn charge_rate(&self) -> Option<f32> {
+        if self.status == BatStatus::Charging { self.watts } else { None }
+    }
+    /// Energy now, or level × full when only one of them is known.
+    pub fn wh(&self) -> Option<f64> {
+        self.energy.map(|e| e as f64).or_else(|| self.full.map(|f| f as f64 * self.level as f64 / 100.0))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Run,
@@ -340,6 +458,12 @@ pub struct Snapshot {
     pub ifaces: Vec<IfaceInfo>,
     pub uptime: f64,
     pub machine: Arc<Machine>,
+    /// The system battery (None on a machine without one).
+    pub battery: Option<BatteryInfo>,
+    /// This moment's power sample (None without a battery).
+    pub power: Option<PowerFrame>,
+    /// RAPL split when the helper's file is fresh.
+    pub rapl: Option<Rapl>,
 }
 
 #[cfg(test)]

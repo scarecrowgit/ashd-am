@@ -7,6 +7,7 @@ mod format;
 mod history;
 mod keymap;
 mod model;
+mod power;
 mod sampler;
 mod settings;
 mod store;
@@ -18,11 +19,14 @@ use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px
 
 use crate::theme::{Theme, ThemeName};
 
-const USAGE: &str = "usage: ashd-am [--theme ash|ink|midnight|moss|lumen] [--record]
+const USAGE: &str = "usage: ashd-am [--theme ash|ink|midnight|moss|lumen] [--record | --record-power [SECONDS]]
 
-  --theme NAME   fixed theme (default: follow $XDG_STATE_HOME/ashd/theme)
-  --record       no window: only sample and keep the on-disk history
-                 ($XDG_STATE_HOME/ashd-am/), e.g. from a user service";
+  --theme NAME          fixed theme (default: follow $XDG_STATE_HOME/ashd/theme)
+  --record              no window: sample everything and keep the on-disk history
+                        ($XDG_STATE_HOME/ashd-am/), e.g. from a user service
+  --record-power [S]    no window, laptops: record only the battery, charger, panel and
+                        RAPL every S seconds (default 30, aligned to the clock) into the
+                        same store, for the battery usage view; yields to the app";
 
 fn main() {
     let mut forced: Option<ThemeName> = None;
@@ -38,6 +42,20 @@ fn main() {
             },
             "--record" => {
                 sampler::record_forever();
+                return;
+            }
+            "--record-power" => {
+                let secs = match args.next() {
+                    None => 30.0,
+                    Some(v) => match v.parse::<f64>() {
+                        Ok(s) if (5.0..=600.0).contains(&s) => s,
+                        _ => {
+                            eprintln!("ashd-am: --record-power takes 5..600 seconds\n{USAGE}");
+                            std::process::exit(2);
+                        }
+                    },
+                };
+                sampler::record_power_forever(secs);
                 return;
             }
             "-h" | "--help" => {

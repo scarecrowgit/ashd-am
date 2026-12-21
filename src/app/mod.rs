@@ -2,6 +2,7 @@
 //! `region::render(app, &Moment, window, cx)`; key presses go through `keymap` into
 //! [`AmApp::apply`].
 
+mod battery;
 mod charts;
 mod detail;
 mod kit;
@@ -22,7 +23,8 @@ use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div
 use crate::columns::{self, ColId};
 use crate::history::{History, ProcSeries, SysSeries, Window as TimeWindow};
 use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode, PromptKind};
-use crate::model::{Key, Kind, ProcRow, Snapshot, SysFrame};
+use crate::model::{Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
+use crate::power::{self, PowerSeries};
 use crate::sampler::{self, Cmd};
 use crate::settings::{PRESETS, Settings};
 use crate::sys::act::{self, Outcome, Strace};
@@ -51,6 +53,14 @@ pub struct Moment {
     /// Keys started / exiting near the cursor.
     pub new_keys: HashSet<Key>,
     pub old_keys: HashSet<Key>,
+    /// The battery at the cursor (None without a battery, or no sample near the cursor).
+    pub power: Option<PowerFrame>,
+    /// The draw averaged over the 5 minutes before the cursor (on battery only).
+    pub avg_draw: Option<f32>,
+    /// Bucketed battery series (None on a machine without a battery).
+    pub pseries: Option<Arc<PowerSeries>>,
+    /// The cursor sits in a hole in the battery samples (suspend, nothing recording).
+    pub pgap: Option<power::Gap>,
 }
 
 impl Moment {
@@ -106,6 +116,9 @@ pub struct AmApp {
     hist_rows: Option<(f64, u64, Arc<Vec<ProcRow>>)>,
     series: Option<(TimeWindow, u64, Arc<SysSeries>)>,
     pseries: Option<PSeriesCache>,
+    power_series: Option<(TimeWindow, u64, Arc<PowerSeries>)>,
+    /// (sample count, last sample time) → the battery view's report.
+    battery_report: Option<((usize, f64), Arc<power::Report>)>,
     pub inspect: Option<Inspect>,
     inspect_at: Option<(u32, Instant)>,
     inspect_task: Option<Task<()>>,
@@ -207,6 +220,8 @@ impl AmApp {
             hist_rows: None,
             series: None,
             pseries: None,
+            power_series: None,
+            battery_report: None,
             inspect: None,
             inspect_at: None,
             inspect_task: None,
@@ -442,7 +457,33 @@ impl AmApp {
         }
         self.scroll_top = self.scroll_top.min(vis.len().saturating_sub(page.min(vis.len())));
 
-        Moment { now, win, t, idx, live, mode, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys }
+        // battery: live sample, or the one nearest the cursor; series over the window
+        let has_bat = snap.as_ref().is_some_and(|s| s.battery.is_some());
+        let (mut power_now, mut avg_draw, mut pseries, mut pgap) = (None, None, None, None);
+        if has_bat && let Ok(h) = self.hist.read() {
+            power_now = if live { snap.as_ref().and_then(|s| s.power.clone()) } else { h.power_at(t).cloned() };
+            if power_now.is_none() && !live {
+                pgap = power::gap_at(h.power(), t);
+            }
+            let fine = h.power_fine();
+            let src = if fine.first().is_some_and(|f| f.t <= t - 300.0) || h.power().is_empty() { fine } else { h.power() };
+            avg_draw = power::avg_draw(src, t, 300.0).or_else(|| power::avg_draw(h.power(), t, 300.0));
+            pseries = Some(match &self.power_series {
+                Some((w, v, s)) if *w == win && (*v == version || self.paused) => s.clone(),
+                _ => {
+                    let s = Arc::new(power::series(h.power_for(&win), win.n, win.step, win.end));
+                    self.power_series = Some((win, version, s.clone()));
+                    s
+                }
+            });
+        }
+
+        Moment { now, win, t, idx, live, mode, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap }
+    }
+
+    /// A system battery exists (everything battery-related is hidden otherwise).
+    pub fn has_battery(&self) -> bool {
+        self.snap.as_ref().is_some_and(|s| s.battery.is_some())
     }
 
     /// Bucketed series of `keys` over the moment's window (cached per window+version).
@@ -566,6 +607,11 @@ impl AmApp {
                 self.mi = cols.iter().position(|c| *c == self.s.sort).unwrap_or(0);
                 self.open_modal(Modal::Sort);
             }
+            Action::Battery => {
+                if self.has_battery() {
+                    self.open_modal(Modal::Battery);
+                }
+            }
             Action::UserMenu => {
                 self.mi = 0;
                 self.open_modal(Modal::User);
@@ -623,6 +669,7 @@ impl AmApp {
                     Box_::Net => bx.net = !bx.net,
                     Box_::Gpu => bx.gpu = !bx.gpu,
                     Box_::Hist => bx.hist = !bx.hist,
+                    Box_::Bat => bx.bat = !bx.bat,
                 }
                 self.save_settings(cx);
             }
@@ -945,7 +992,7 @@ impl Render for AmApp {
             .overflow_hidden()
             .child(top::title_bar(self, &m, cx))
             .child(top::toolbar(self, &m, cx))
-            .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu, |d| d.child(meters::render(self, &m, cx)))
+            .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
             .child(
                 div()
                     .flex()

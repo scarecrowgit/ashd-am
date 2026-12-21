@@ -1,6 +1,10 @@
 //! The background sampler: reads /proc and /sys on its own thread, turns counters into
 //! rates, feeds the history (2 s and 10 s tiers, 10 s on disk) and hands each live
 //! [`Snapshot`] to the UI. The UI thread never touches /proc for the table or meters.
+//!
+//! Power (battery, mains, panel, RAPL) is read every 2 s into a [`PowerFrame`]; every 10 s
+//! one goes to `power.jsonl` while this process holds `power.lock`. [`record_power_forever`]
+//! is the light recorder for laptops: power only, one aligned wake-up per interval.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -9,12 +13,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::history::{COARSE_STEP, FINE_STEP, History};
-use crate::model::{DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, ProcRow, Snapshot, SysFrame};
-use crate::store::{self, Store};
+use crate::model::{BatteryInfo, DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, PowerFrame, ProcRow, Rapl, Snapshot, SysFrame};
+use crate::store::{self, PowerStore, Store};
 use crate::sys::inspect;
 use crate::sys::process::{ProcReader, RawProc};
 use crate::sys::procfs::{self, CpuTicks};
-use crate::sys::system::{self, Gpu, Sensors};
+use crate::sys::system::{self, Gpu, PowerSources, Sensors};
 
 pub enum Cmd {
     Interval(Duration),
@@ -127,6 +131,40 @@ pub struct Sampler {
     pressure_quiet_until: f64,
     evented: HashSet<Key>,
     fine_rows_prev: HashMap<Key, (u32, Arc<str>, u64)>,
+    // power
+    power_src: PowerSources,
+    power_read: Option<Instant>,
+    power_coarse_t: f64,
+    battery: Option<BatteryInfo>,
+    power: Option<PowerFrame>,
+    rapl: Option<Rapl>,
+    /// A new power sample for the history (and whether it is a 10 s one).
+    pending_power: Option<(PowerFrame, bool)>,
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// One power sample from a battery reading, the panel state and RAPL, stamped with the
+/// clocks that tell a suspend from a missing sample.
+pub fn power_frame(t: f64, b: &BatteryInfo, screen: Option<bool>, rapl: Option<&Rapl>) -> PowerFrame {
+    let up = clock(libc::CLOCK_BOOTTIME);
+    PowerFrame {
+        t,
+        up,
+        slept: (up - clock(libc::CLOCK_MONOTONIC)).max(0.0),
+        level: b.level,
+        status: b.status,
+        watts: b.watts,
+        energy: b.energy,
+        full: b.full,
+        ac: b.ac,
+        screen,
+        pkg_w: rapl.map(|r| r.package),
+        cores_w: rapl.map(|r| r.cores),
+        gpu_w: rapl.map(|r| r.gpu),
+    }
 }
 
 fn clock(id: libc::clockid_t) -> f64 {
@@ -174,6 +212,13 @@ impl Sampler {
             pressure_quiet_until: 0.0,
             evented: HashSet::new(),
             fine_rows_prev: HashMap::new(),
+            power_src: PowerSources::find(),
+            power_read: None,
+            power_coarse_t: f64::NEG_INFINITY,
+            battery: None,
+            power: None,
+            rapl: None,
+            pending_power: None,
         }
     }
 
@@ -265,6 +310,19 @@ impl Sampler {
         };
         self.prev = Some(cur);
         self.seq += 1;
+        if self.power_read.is_none_or(|p| p.elapsed().as_secs_f64() >= FINE_STEP - 0.25) {
+            self.power_read = Some(Instant::now());
+            self.battery = self.power_src.battery();
+            self.rapl = self.power_src.rapl(unix_ms());
+            self.power = self.battery.as_ref().map(|b| power_frame(t, b, self.power_src.screen(), self.rapl.as_ref()));
+            if let Some(p) = &self.power {
+                let coarse = t - self.power_coarse_t >= COARSE_STEP - 0.25;
+                if coarse {
+                    self.power_coarse_t = t;
+                }
+                self.pending_power = Some((p.clone(), coarse));
+            }
+        }
         let snap = Snapshot {
             seq: self.seq,
             t,
@@ -275,6 +333,9 @@ impl Sampler {
             ifaces: self.ifaces.clone(),
             uptime,
             machine: self.machine.clone(),
+            battery: self.battery.clone(),
+            power: self.power.clone(),
+            rapl: self.rapl,
         };
         (snap, fine, coarse)
     }
@@ -517,10 +578,12 @@ pub fn spawn(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<S
 pub fn load_history(hist: &Arc<RwLock<History>>) -> Option<Store> {
     let dir = store::state_dir();
     let (s10, s5, ev) = store::load(&dir);
+    let power = store::load_power(&dir);
     let now = now_unix();
     let writer = Store::open(&dir);
     if let Ok(mut h) = hist.write() {
         h.load(s10, s5, ev, now);
+        h.load_power(power, now);
         let rolled = h.age_out(now);
         if let Some(w) = &writer {
             w.append_rollups(&rolled);
@@ -534,7 +597,11 @@ pub fn load_history(hist: &Arc<RwLock<History>>) -> Option<Store> {
 
 fn run(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapshot>>>, rx: mpsc::Receiver<Cmd>, mut interval: Duration) {
     let writer = load_history(&hist);
+    let dir = store::state_dir();
     let mut s = Sampler::new();
+    let mut power_writer: Option<PowerStore> = None;
+    let mut power_tried: Option<Instant> = None;
+    let mut power_trimmed: Option<Instant> = None;
     let mut next = Instant::now();
     let mut trimmed = Instant::now();
     loop {
@@ -578,6 +645,23 @@ fn run(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapsho
                 rolled = h.age_out(t);
             }
         }
+        if let Some((p, coarse)) = s.pending_power.take() {
+            if let Ok(mut h) = hist.write() {
+                h.push_power(p.clone(), coarse);
+            }
+            // whoever holds power.lock writes; the light recorder may hold it now
+            if coarse && power_writer.is_none() && power_tried.is_none_or(|i| i.elapsed() > Duration::from_secs(30)) {
+                power_tried = Some(Instant::now());
+                power_writer = PowerStore::open(&dir);
+            }
+            if coarse && let Some(w) = &power_writer {
+                w.append(&p);
+                if power_trimmed.is_none_or(|i| i.elapsed() > Duration::from_secs(3600)) {
+                    w.trim(t);
+                    power_trimmed = Some(Instant::now());
+                }
+            }
+        }
         if let Some(w) = &writer {
             if let Some((f, _)) = &coarse {
                 w.append_sys10(f);
@@ -606,6 +690,36 @@ pub fn record_forever() {
     let _tx = spawn(hist, None, Duration::from_secs(2));
     loop {
         std::thread::park();
+    }
+}
+
+/// The light recorder (`ashd-am --record-power [SECONDS]`): battery, mains, panel and RAPL
+/// only, into `power.jsonl`, waking once per interval on a wall-clock multiple of it (so it
+/// shares the wake-up with other aligned timers). Reads a dozen small sysfs files per
+/// sample and nothing in /proc. Writes only while it holds `power.lock`; while the app (or
+/// `--record`) holds it, it just keeps trying once per interval.
+pub fn record_power_forever(interval: f64) {
+    let interval = interval.clamp(5.0, 600.0);
+    let dir = store::state_dir();
+    let mut src = PowerSources::find();
+    let mut writer: Option<PowerStore> = None;
+    let mut trimmed: Option<Instant> = None;
+    loop {
+        let now = now_unix();
+        let next = (now / interval).floor() * interval + interval;
+        std::thread::sleep(Duration::from_secs_f64((next - now).max(0.05)));
+        let Some(b) = src.battery() else { continue };
+        if writer.is_none() {
+            writer = PowerStore::open(&dir);
+        }
+        let Some(w) = &writer else { continue };
+        let rapl = src.rapl(unix_ms());
+        let t = now_unix();
+        w.append(&power_frame(t, &b, src.screen(), rapl.as_ref()));
+        if trimmed.is_none_or(|i| i.elapsed() > Duration::from_secs(3600)) {
+            w.trim(t);
+            trimmed = Some(Instant::now());
+        }
     }
 }
 

@@ -94,6 +94,29 @@ pub fn hline(window: &mut Window, b: &Bounds<Pixels>, y: f32, color: Hsla, dashe
     }
 }
 
+/// A dashed 1px segment between two points given as (fraction of the width, y in px),
+/// clipped to the bounds horizontally.
+pub fn dashed(window: &mut Window, b: &Bounds<Pixels>, p0: (f32, f32), p1: (f32, f32), color: Hsla) {
+    let w = f32::from(b.size.width);
+    let (mut a, mut c) = (p0, p1);
+    if c.0 <= a.0 || c.0 < 0.0 || a.0 > 1.0 {
+        return;
+    }
+    let lerp = |x: f32| p0.1 + (p1.1 - p0.1) * ((x - p0.0) / (p1.0 - p0.0));
+    if a.0 < 0.0 {
+        a = (0.0, lerp(0.0));
+    }
+    if c.0 > 1.0 {
+        c = (1.0, lerp(1.0));
+    }
+    let mut pb = PathBuilder::stroke(px(1.2)).dash_array(&[px(3.), px(3.)]);
+    pb.move_to(point(b.origin.x + px(a.0 * w), b.origin.y + px(a.1)));
+    pb.line_to(point(b.origin.x + px(c.0 * w), b.origin.y + px(c.1)));
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
 /// A 1px vertical marker at fraction `f` of the width.
 pub fn vline(window: &mut Window, b: &Bounds<Pixels>, f: f32, color: Hsla) {
     let x = b.origin.x + b.size.width * f.clamp(0.0, 1.0);

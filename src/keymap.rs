@@ -80,6 +80,8 @@ pub enum Modal {
     Help,
     User,
     Sort,
+    /// Battery usage and health (only on a machine with a battery).
+    Battery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +124,7 @@ pub enum Box_ {
     Net,
     Gpu,
     Hist,
+    Bat,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +149,7 @@ pub enum Action {
     NextMatch,
     SortMenu,
     UserMenu,
+    Battery,
     Kill,
     Quit,
     // views
@@ -205,6 +209,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::Escape | Key::F(10) => return Some(A::Close),
                 Key::F(1) | Key::Char('q') if m == Modal::Help => return Some(A::Close),
                 Key::F(2) if m == Modal::Setup => return Some(A::Close),
+                Key::Char('B') | Key::Char('q') if m == Modal::Battery => return Some(A::Close),
                 _ => {}
             }
             match m {
@@ -228,7 +233,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     Key::Left => Some(A::SetupTab(-1)),
                     _ => None,
                 },
-                Modal::Help => None,
+                Modal::Help | Modal::Battery => None,
             }
         }
         Mode::Main => {
@@ -300,6 +305,8 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '3' => A::ToggleBox(Box_::Net),
                     '4' => A::ToggleBox(Box_::Gpu),
                     '5' => A::ToggleBox(Box_::Hist),
+                    '6' => A::ToggleBox(Box_::Bat),
+                    'B' => A::Battery,
                     'b' => A::IfacePrev,
                     'N' => A::IfaceNext,
                     _ => return None,
@@ -327,6 +334,9 @@ pub fn sig_after_digit(buf: &str, d: u8) -> (String, Option<i32>) {
     };
     (b, sig)
 }
+
+/// Shown in the help dialog only on a machine with a battery.
+pub const HELP_BATTERY: (&str, &[(&str, &str)]) = ("Battery", &[("B", "battery usage: screen time, sleep drain, health"), ("6", "battery meter and charts")]);
 
 /// The help dialog: (section, [(keys, what)]).
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -425,6 +435,10 @@ mod tests {
         assert_eq!(action(Mode::Main, key("f9", None, false)), Some(Action::Kill));
         assert_eq!(action(Mode::Main, key("tab", None, true)), Some(Action::PrevScreen));
         assert_eq!(m("y", "y", false), None);
+        assert_eq!(m("b", "B", true), Some(Action::Battery));
+        assert_eq!(m("6", "6", false), Some(Action::ToggleBox(Box_::Bat)));
+        assert_eq!(action(Mode::Modal(Modal::Battery), key("b", Some("B"), true)), Some(Action::Close));
+        assert_eq!(action(Mode::Modal(Modal::Battery), key("escape", None, false)), Some(Action::Close));
     }
 
     #[test]

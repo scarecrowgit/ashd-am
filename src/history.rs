@@ -7,13 +7,15 @@
 //!   keyframe + delta encoded (most processes are idle, so a delta frame is small).
 //! - `metas`: who each [`Key`] is (pid, command, start time, lifetime).
 //! - `events`: the event lane.
+//! - `power_fine` / `power`: battery samples ([`PowerFrame`]), every 2 s for the last hour
+//!   and every 10 s (30 s from `--record-power`) for [`POWER_SPAN`]; empty without a battery.
 //!
 //! Pure memory: no I/O here (see `store.rs`), no locking (the sampler wraps it in a RwLock).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use crate::model::{Event, Key, Kind, ProcRow, SysFrame};
+use crate::model::{Event, Key, Kind, PowerFrame, ProcRow, SysFrame};
 
 pub const FINE_STEP: f64 = 2.0;
 pub const COARSE_STEP: f64 = 10.0;
@@ -21,6 +23,8 @@ pub const ROLLUP_STEP: f64 = 300.0;
 pub const FINE_SPAN: f64 = 3600.0;
 pub const DAY: f64 = 86400.0;
 pub const WEEK: f64 = 7.0 * DAY;
+/// Power samples are kept a day longer than a week, so "the last 7 days" are whole days.
+pub const POWER_SPAN: f64 = 8.0 * DAY;
 /// Keyframe every this many frames.
 const GROUP_LEN: usize = 30;
 /// Hard cap on remembered process instances (short-lived builds can spawn thousands).
@@ -369,6 +373,9 @@ pub struct History {
     pub coarse: ProcTier,
     pub metas: HashMap<Key, ProcMeta>,
     pub events: VecDeque<Event>,
+    /// Kept contiguous (see [`History::power`]).
+    power_fine: VecDeque<PowerFrame>,
+    power: VecDeque<PowerFrame>,
     /// Bumped on every change (views cache on it).
     pub version: u64,
     /// Everything before this is already in `rollup` (so it is never rolled up twice).
@@ -392,6 +399,8 @@ impl History {
             coarse: ProcTier::new(COARSE_STEP, DAY),
             metas: HashMap::new(),
             events: VecDeque::new(),
+            power_fine: VecDeque::new(),
+            power: VecDeque::new(),
             version: 0,
             rolled_until: f64::NEG_INFINITY,
             roll_acc: Vec::new(),
@@ -415,6 +424,60 @@ impl History {
         ev.sort_by(|a, b| a.t.total_cmp(&b.t));
         self.events = ev.into();
         self.version += 1;
+    }
+
+    /// Seed the power samples from disk (sorted; older than [`POWER_SPAN`] dropped).
+    pub fn load_power(&mut self, mut frames: Vec<PowerFrame>, now: f64) {
+        frames.retain(|f| f.t >= now - POWER_SPAN && f.t.is_finite());
+        frames.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let newest = self.power.front().map(|f| f.t).unwrap_or(f64::INFINITY);
+        let mut old: VecDeque<PowerFrame> = frames.into_iter().filter(|f| f.t < newest).collect();
+        old.extend(self.power.drain(..));
+        self.power = old;
+        self.power.make_contiguous();
+        self.version += 1;
+    }
+
+    /// A power sample: always into the 2 s tier, and into the long one when `coarse`.
+    pub fn push_power(&mut self, f: PowerFrame, coarse: bool) {
+        if coarse {
+            self.power.push_back(f.clone());
+            self.power.make_contiguous();
+        }
+        self.power_fine.push_back(f);
+        self.power_fine.make_contiguous();
+        self.version += 1;
+    }
+
+    /// The long power tier (10 s / 30 s samples, 8 days), oldest first.
+    pub fn power(&self) -> &[PowerFrame] {
+        self.power.as_slices().0
+    }
+
+    /// The 2 s power tier (the last hour).
+    pub fn power_fine(&self) -> &[PowerFrame] {
+        self.power_fine.as_slices().0
+    }
+
+    /// The tier that covers a chart window best.
+    pub fn power_for(&self, w: &Window) -> &[PowerFrame] {
+        let fine = self.power_fine();
+        if w.span() <= FINE_SPAN + 1.0 && fine.first().is_some_and(|f| f.t <= w.start() + w.step) { fine } else { self.power() }
+    }
+
+    /// The power sample nearest `t` (within 90 s), fine tier first.
+    pub fn power_at(&self, t: f64) -> Option<&PowerFrame> {
+        let near = |v: &[PowerFrame]| -> Option<usize> {
+            let i = v.partition_point(|f| f.t < t);
+            [i.checked_sub(1), (i < v.len()).then_some(i)].into_iter().flatten().min_by(|a, b| (v[*a].t - t).abs().total_cmp(&(v[*b].t - t).abs()))
+        };
+        let a = near(self.power_fine()).map(|i| &self.power_fine()[i]);
+        let b = near(self.power()).map(|i| &self.power()[i]);
+        let best = match (a, b) {
+            (Some(a), Some(b)) => Some(if (a.t - t).abs() <= (b.t - t).abs() { a } else { b }),
+            (a, b) => a.or(b),
+        }?;
+        ((best.t - t).abs() <= 90.0).then_some(best)
     }
 
     pub fn push_sys(&mut self, f: SysFrame) {
@@ -481,6 +544,19 @@ impl History {
         }
         while self.events.front().is_some_and(|e| e.t < now - WEEK) {
             self.events.pop_front();
+        }
+        let mut trimmed = false;
+        while self.power_fine.front().is_some_and(|f| f.t < now - FINE_SPAN) {
+            self.power_fine.pop_front();
+            trimmed = true;
+        }
+        while self.power.front().is_some_and(|f| f.t < now - POWER_SPAN) {
+            self.power.pop_front();
+            trimmed = true;
+        }
+        if trimmed {
+            self.power_fine.make_contiguous();
+            self.power.make_contiguous();
         }
         // metas nobody can see any more
         let horizon = self.coarse.first_t().unwrap_or(now - DAY).min(self.fine.first_t().unwrap_or(now));
@@ -828,5 +904,31 @@ mod tests {
         assert_eq!(h.events[0].text, "a");
         let w = Window { n: 4, step: 10.0, end: 60.0 };
         assert_eq!(h.events_in(&w).len(), 1);
+    }
+
+    fn pf(t: f64) -> PowerFrame {
+        PowerFrame { t, up: t, level: 50.0, ..Default::default() }
+    }
+
+    #[test]
+    fn power_tiers() {
+        let mut h = History::new();
+        let now = 20.0 * DAY;
+        h.load_power(vec![pf(now - 9.0 * DAY), pf(now - 100.0), pf(now - 200.0)], now);
+        assert_eq!(h.power().len(), 2, "older than 8 days dropped");
+        assert!(h.power()[0].t < h.power()[1].t, "sorted");
+        for i in 0..2000 {
+            h.push_power(pf(now + i as f64 * 2.0), i % 5 == 0);
+        }
+        let end = now + 3998.0;
+        h.age_out(end);
+        assert!(h.power_fine().first().unwrap().t >= end - FINE_SPAN);
+        assert_eq!(h.power().len(), 2 + 400);
+        assert_eq!(h.power_at(now + 101.0).unwrap().t, now + 100.0);
+        assert!(h.power_at(now - 5000.0).is_none(), "nothing within 90 s");
+        let w5 = Window::ending(end, 60, 5.0);
+        assert_eq!(h.power_for(&w5).len(), h.power_fine().len());
+        let w24 = Window::ending(end, 144, 600.0);
+        assert_eq!(h.power_for(&w24).len(), h.power().len());
     }
 }

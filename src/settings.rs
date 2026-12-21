@@ -190,20 +190,22 @@ pub struct Boxes {
     pub net: bool,
     pub gpu: bool,
     pub hist: bool,
+    /// The battery meter and charts (only on a machine with a battery).
+    pub bat: bool,
 }
 
 impl Default for Boxes {
     fn default() -> Self {
-        Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true }
+        Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }
     }
 }
 
 /// Layout presets (the toolbar's "preset N").
 pub const PRESETS: [(&str, Boxes); 4] = [
-    ("all", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true }),
-    ("cpu+mem", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false }),
-    ("proc only", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false }),
-    ("history+proc", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true }),
+    ("all", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }),
+    ("cpu+mem", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false, bat: false }),
+    ("proc only", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false }),
+    ("history+proc", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true, bat: true }),
 ];
 
 pub const INTERVALS: [u64; 6] = [100, 250, 500, 1000, 2000, 5000];
@@ -301,6 +303,9 @@ mod tests {
         assert_eq!(bad.interval_ms, 1000);
         assert_eq!(bad.screens.len(), 2);
         assert_eq!(bad.screen, 1);
+        // settings saved before the battery box existed: it is on
+        let old: Settings = serde_json::from_str(r#"{"boxes": {"cpu": true, "mem": false, "net": true, "gpu": true, "hist": true}}"#).unwrap();
+        assert!(old.boxes.bat && !old.boxes.mem);
     }
 
     #[test]

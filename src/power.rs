@@ -1,0 +1,810 @@
+//! Battery accounting over power samples ([`PowerFrame`]): where the time went (screen on,
+//! awake with the screen off, asleep, on battery, on the charger), what it cost (Wh and % of
+//! the pack spent on battery, drain while asleep) and what went back in (charged Wh,
+//! charge sessions). Pure; every figure is tested on synthetic sample streams.
+//!
+//! Between two consecutive samples `a` → `b` (a [`Span`]):
+//! - the boot clock (`up`, CLOCK_BOOTTIME) gives the true elapsed time even when the wall
+//!   clock jumps; `slept` (BOOTTIME − MONOTONIC) gives exactly how much of it was suspend;
+//! - a reboot in between (`up` or `slept` went down), wall time going backwards, or more than
+//!   [`MAX_AWAKE_GAP`] awake without a sample (nothing was recording) make the span
+//!   *no data*: it counts as neither use nor idle;
+//! - the state of `a` (screen, battery / charger) holds for the span;
+//! - on battery the energy drop `a.e − b.e` is what was spent; across a suspend the awake
+//!   part is estimated from `a`'s draw and the rest is the drain while asleep.
+
+use crate::format;
+use crate::model::{BatStatus, Event, EventKind, PowerFrame};
+
+/// More than this awake between two samples: nothing was recording, the span is no data.
+pub const MAX_AWAKE_GAP: f64 = 180.0;
+
+/// One stretch between two consecutive samples.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Span {
+    /// Wall clock ends (where the span sits on a chart or in a day).
+    pub t0: f64,
+    pub t1: f64,
+    /// False: no data (nothing recording, reboot, clock went back).
+    pub known: bool,
+    /// True seconds (boot clock) and the suspended part of them.
+    pub elapsed: f64,
+    pub asleep: f64,
+    pub screen: Option<bool>,
+    pub on_battery: bool,
+    pub plugged: bool,
+    /// The charger was plugged in during the span.
+    pub plug_in: bool,
+    /// Taken from the battery while awake / asleep.
+    pub awake_wh: f64,
+    pub awake_pct: f64,
+    pub sleep_wh: f64,
+    pub sleep_pct: f64,
+    /// Put into the battery.
+    pub charged_wh: f64,
+    pub charged_pct: f64,
+}
+
+impl Span {
+    pub fn awake(&self) -> f64 {
+        (self.elapsed - self.asleep).max(0.0)
+    }
+}
+
+pub fn span(a: &PowerFrame, b: &PowerFrame) -> Span {
+    let mut s = Span { t0: a.t, t1: b.t, screen: a.screen, on_battery: a.discharging(), plugged: a.plugged(), ..Default::default() };
+    let wall = b.t - a.t;
+    let same_boot = b.up >= a.up && b.slept >= a.slept - 1.0;
+    if wall <= 0.0 || !same_boot {
+        return s;
+    }
+    let elapsed = b.up - a.up;
+    let asleep = (b.slept - a.slept).clamp(0.0, elapsed);
+    if elapsed - asleep > MAX_AWAKE_GAP {
+        return s;
+    }
+    s.known = true;
+    s.elapsed = elapsed;
+    s.asleep = asleep;
+    s.plug_in = !a.plugged() && b.plugged();
+    let awake = elapsed - asleep;
+    let full = a.full.or(b.full).map(|f| f as f64).filter(|f| *f > 0.0);
+    let to_pct = |wh: f64| full.map(|f| wh / f * 100.0).unwrap_or(0.0);
+    if s.on_battery {
+        let est_awake = a.watts.map(|w| w as f64 * awake / 3600.0);
+        let (spent, spent_pct) = match (b.discharging(), a.wh(), b.wh()) {
+            (true, Some(ea), Some(eb)) => ((ea - eb).max(0.0), ((a.level - b.level) as f64).max(0.0)),
+            (true, _, _) => {
+                let p = ((a.level - b.level) as f64).max(0.0);
+                (full.map(|f| f * p / 100.0).or(est_awake).unwrap_or(0.0), p)
+            }
+            // the charger came in during the span: only the awake draw before it is known
+            _ => {
+                let w = est_awake.unwrap_or(0.0);
+                (w, to_pct(w))
+            }
+        };
+        let awake_wh = if asleep > 0.0 { est_awake.unwrap_or(0.0).min(spent) } else { spent };
+        let k = if spent > 0.0 { awake_wh / spent } else { 1.0 };
+        s.awake_wh = awake_wh;
+        s.sleep_wh = spent - awake_wh;
+        s.awake_pct = spent_pct * k;
+        s.sleep_pct = spent_pct * (1.0 - k);
+    } else if s.plugged
+        && b.plugged()
+        && let (Some(ea), Some(eb)) = (a.wh(), b.wh())
+    {
+        s.charged_wh = (eb - ea).max(0.0);
+        s.charged_pct = ((b.level - a.level) as f64).max(0.0);
+    }
+    s
+}
+
+/// Where the time and the energy went in one period.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub from: f64,
+    pub to: f64,
+    /// The first moment in the period with data.
+    pub data_from: Option<f64>,
+    /// Seconds with data, and without (nothing recording, powered off).
+    pub covered: f64,
+    pub no_data: f64,
+    /// Awake with the internal panel on / off / unknown, and suspended.
+    pub screen_on: f64,
+    pub screen_off: f64,
+    pub screen_unknown: f64,
+    pub asleep: f64,
+    pub on_battery: f64,
+    pub on_charger: f64,
+    /// Taken from the battery (awake + asleep).
+    pub spent_wh: f64,
+    pub spent_pct: f64,
+    /// Screen on while on battery: seconds and Wh (for the average draw).
+    pub screen_on_batt: f64,
+    pub screen_on_wh: f64,
+    /// Suspended on battery: seconds, Wh, %.
+    pub asleep_batt: f64,
+    pub sleep_wh: f64,
+    pub sleep_pct: f64,
+    pub charged_wh: f64,
+    pub charged_pct: f64,
+    pub charge_sessions: u32,
+}
+
+impl Usage {
+    /// Average draw with the screen on, on battery (needs a minute of it).
+    pub fn screen_on_w(&self) -> Option<f64> {
+        (self.screen_on_batt >= 60.0).then(|| self.screen_on_wh / (self.screen_on_batt / 3600.0))
+    }
+    /// Average drain while suspended on battery (needs ten minutes of it).
+    pub fn sleep_w(&self) -> Option<f64> {
+        (self.asleep_batt >= 600.0).then(|| self.sleep_wh / (self.asleep_batt / 3600.0))
+    }
+    /// Battery % per hour on battery (awake and asleep together; needs ten minutes).
+    pub fn pct_per_hour(&self) -> Option<f64> {
+        (self.on_battery >= 600.0 && self.spent_pct > 0.0).then(|| self.spent_pct / (self.on_battery / 3600.0))
+    }
+    pub fn any(&self) -> bool {
+        self.covered > 0.0
+    }
+}
+
+/// Accounting of `frames` (sorted by `t`) over `[from, to)`. Pass `to` no later than now:
+/// the future is not "no data".
+pub fn usage(frames: &[PowerFrame], from: f64, to: f64) -> Usage {
+    let mut u = Usage { from, to, ..Default::default() };
+    if to <= from {
+        return u;
+    }
+    let start = frames.partition_point(|f| f.t <= from).saturating_sub(1);
+    for w in frames[start..].windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.t >= to {
+            break;
+        }
+        if b.t <= from {
+            continue;
+        }
+        let s = span(a, b);
+        if !s.known {
+            continue;
+        }
+        let (lo, hi) = (s.t0.max(from), s.t1.min(to));
+        if hi <= lo {
+            continue;
+        }
+        let f = (hi - lo) / (s.t1 - s.t0);
+        u.data_from = Some(u.data_from.map_or(lo, |d: f64| d.min(lo)));
+        let (el, asleep, awake) = (s.elapsed * f, s.asleep * f, s.awake() * f);
+        u.covered += el;
+        u.asleep += asleep;
+        match s.screen {
+            Some(true) => u.screen_on += awake,
+            Some(false) => u.screen_off += awake,
+            None => u.screen_unknown += awake,
+        }
+        if s.on_battery {
+            u.on_battery += el;
+            u.spent_wh += (s.awake_wh + s.sleep_wh) * f;
+            u.spent_pct += (s.awake_pct + s.sleep_pct) * f;
+            u.asleep_batt += asleep;
+            u.sleep_wh += s.sleep_wh * f;
+            u.sleep_pct += s.sleep_pct * f;
+            if s.screen == Some(true) {
+                u.screen_on_batt += awake;
+                u.screen_on_wh += s.awake_wh * f;
+            }
+        } else if s.plugged {
+            u.on_charger += el;
+            u.charged_wh += s.charged_wh * f;
+            u.charged_pct += s.charged_pct * f;
+        }
+        if s.plug_in && s.t1 > from && s.t1 <= to {
+            u.charge_sessions += 1;
+        }
+    }
+    u.no_data = ((to - from) - u.covered).max(0.0);
+    u
+}
+
+/// A stretch on battery: from the unplug (or the first sample) to the plug-in (or now).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Session {
+    pub start: f64,
+    /// None: still on battery.
+    pub end: Option<f64>,
+    /// The data begins on battery: the real unplug is older than any sample.
+    pub from_data_start: bool,
+}
+
+/// The current battery session, or the last one when on the charger now.
+pub fn since_unplug(frames: &[PowerFrame]) -> Option<Session> {
+    let last_batt = frames.iter().rposition(|f| !f.plugged())?;
+    let end = frames.get(last_batt + 1).map(|f| f.t);
+    let first = frames[..=last_batt].iter().rposition(|f| f.plugged()).map(|i| i + 1);
+    Some(match first {
+        Some(i) => Session { start: frames[i].t, end, from_data_start: false },
+        None => Session { start: frames[0].t, end, from_data_start: true },
+    })
+}
+
+/// When the battery was last full (status Full, or ≥ 99.5 % on the charger).
+pub fn last_full(frames: &[PowerFrame]) -> Option<f64> {
+    frames.iter().rev().find(|f| f.status == BatStatus::Full || (f.plugged() && f.level >= 99.5)).map(|f| f.t)
+}
+
+/// One suspend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sleep {
+    /// Went to sleep / woke (wall clock).
+    pub t0: f64,
+    pub t1: f64,
+    pub asleep: f64,
+    pub on_battery: bool,
+    pub wh: f64,
+    pub pct: f64,
+}
+
+impl Sleep {
+    pub fn avg_w(&self) -> Option<f64> {
+        (self.on_battery && self.asleep >= 600.0).then(|| self.wh / (self.asleep / 3600.0))
+    }
+}
+
+/// Suspends of at least a minute that ended in `(from, to]`.
+pub fn sleeps(frames: &[PowerFrame], from: f64, to: f64) -> Vec<Sleep> {
+    frames
+        .windows(2)
+        .filter(|w| w[1].t > from && w[1].t <= to)
+        .map(|w| span(&w[0], &w[1]))
+        .filter(|s| s.known && s.asleep >= 60.0)
+        .map(|s| Sleep { t0: s.t0, t1: s.t1, asleep: s.asleep, on_battery: s.on_battery, wh: s.sleep_wh, pct: s.sleep_pct })
+        .collect()
+}
+
+/// A discharge from one plug-out to the next plug-in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    pub t0: f64,
+    pub t1: f64,
+    pub from_level: f32,
+    pub to_level: f32,
+    pub awake: f64,
+    pub asleep: f64,
+    pub no_data: f64,
+    pub wh: f64,
+    pub awake_wh: f64,
+}
+
+impl Stretch {
+    /// Average draw while awake.
+    pub fn awake_w(&self) -> Option<f64> {
+        (self.awake >= 600.0).then(|| self.awake_wh / (self.awake / 3600.0))
+    }
+    pub fn drop(&self) -> f32 {
+        self.from_level - self.to_level
+    }
+}
+
+/// Discharges that dropped at least `min_drop` %, oldest first. A stretch runs while the
+/// battery discharges; missing samples inside it count as no data, not as its end.
+pub fn discharges(frames: &[PowerFrame], min_drop: f32) -> Vec<Stretch> {
+    let mut out = Vec::new();
+    let mut cur: Option<Stretch> = None;
+    for w in frames.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.discharging() {
+            let s = span(a, b);
+            let c = cur.get_or_insert(Stretch { t0: a.t, t1: a.t, from_level: a.level, to_level: a.level, awake: 0.0, asleep: 0.0, no_data: 0.0, wh: 0.0, awake_wh: 0.0 });
+            if s.known {
+                c.awake += s.awake();
+                c.asleep += s.asleep;
+                c.wh += s.awake_wh + s.sleep_wh;
+                c.awake_wh += s.awake_wh;
+            } else {
+                c.no_data += (b.t - a.t).max(0.0);
+                if let (Some(ea), Some(eb)) = (a.wh(), b.wh()) {
+                    c.wh += (ea - eb).max(0.0);
+                }
+            }
+            c.t1 = b.t;
+            c.to_level = b.level;
+        }
+        if !b.discharging()
+            && let Some(c) = cur.take()
+            && c.drop() >= min_drop
+        {
+            out.push(c);
+        }
+    }
+    if let Some(c) = cur
+        && c.drop() >= min_drop
+    {
+        out.push(c);
+    }
+    out
+}
+
+/// The draw averaged over the last `span` seconds of continuous discharge up to `t`
+/// (a plug-in, a suspend or a missing sample ends the average).
+pub fn avg_draw(frames: &[PowerFrame], t: f64, span_s: f64) -> Option<f32> {
+    let end = frames.partition_point(|f| f.t <= t + 0.5);
+    let (mut sum, mut n) = (0.0f64, 0u32);
+    let mut next: Option<&PowerFrame> = None;
+    for f in frames[..end].iter().rev() {
+        if t - f.t > span_s || !f.discharging() {
+            break;
+        }
+        if let Some(nx) = next
+            && (nx.t - f.t > 60.0 || nx.slept - f.slept > 5.0)
+        {
+            break;
+        }
+        if let Some(w) = f.watts {
+            sum += w as f64;
+            n += 1;
+        }
+        next = Some(f);
+    }
+    (n > 0).then(|| (sum / n as f64) as f32)
+}
+
+/// Seconds until empty (discharging) or full (charging) at `watts`; None below a quarter
+/// watt, without energy figures, or beyond 100 h.
+pub fn time_left(p: &PowerFrame, watts: f32) -> Option<f64> {
+    if !watts.is_finite() || watts < 0.25 {
+        return None;
+    }
+    let now = p.wh()?;
+    let wh = match p.status {
+        BatStatus::Discharging => now,
+        BatStatus::Charging => (p.full? as f64 - now).max(0.0),
+        _ => return None,
+    };
+    let s = wh / watts as f64 * 3600.0;
+    (s.is_finite() && s < 100.0 * 3600.0).then_some(s)
+}
+
+/// A drop in % for a label: `4`, `0.5`.
+fn pct(p: f64) -> String {
+    if p < 0.95 { format!("{p:.1}") } else { format!("{p:.0}") }
+}
+
+/// Event-lane marks derived from the power samples in `(t0, t1]`: charger plugged in /
+/// unplugged, 20 % and 10 % crossed on battery, and each suspend with its drain.
+pub fn events(frames: &[PowerFrame], t0: f64, t1: f64) -> Vec<Event> {
+    let mut out = Vec::new();
+    let start = frames.partition_point(|f| f.t <= t0).saturating_sub(1);
+    for w in frames[start..].windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if b.t <= t0 {
+            continue;
+        }
+        if b.t > t1 {
+            break;
+        }
+        let lvl = b.level.round() as i32;
+        let s = span(a, b);
+        if s.known && s.asleep >= 60.0 {
+            let text = if s.on_battery && b.discharging() {
+                let avg = (s.asleep >= 600.0).then(|| format!(" · {} W", format::watts(s.sleep_wh / (s.asleep / 3600.0))));
+                format!("slept {} · −{}%{}", format::dur(s.asleep), pct(s.sleep_pct), avg.unwrap_or_default())
+            } else {
+                format!("slept {}", format::dur(s.asleep))
+            };
+            out.push(Event { t: b.t, kind: EventKind::Info, text });
+        }
+        if !a.plugged() && b.plugged() {
+            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("charger plugged in · {lvl}%") });
+        } else if a.plugged() && !b.plugged() {
+            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("unplugged · {lvl}%") });
+        }
+        if b.discharging() {
+            if a.level > 10.0 && b.level <= 10.0 {
+                out.push(Event { t: b.t, kind: EventKind::Err, text: format!("battery {lvl}%") });
+            } else if a.level > 20.0 && b.level <= 20.0 {
+                out.push(Event { t: b.t, kind: EventKind::Warn, text: format!("battery {lvl}%") });
+            }
+        }
+    }
+    out
+}
+
+/// Everything the battery view shows, computed in one go.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub now: f64,
+    /// The first sample on record.
+    pub data_from: Option<f64>,
+    /// Today first, then the six days before it (local midnights).
+    pub days: Vec<Usage>,
+    pub week: Usage,
+    pub since_unplug: Option<(Session, Usage)>,
+    pub since_full: Option<(f64, Usage)>,
+    /// Newest first.
+    pub sleeps: Vec<Sleep>,
+    /// Newest first.
+    pub discharges: Vec<Stretch>,
+}
+
+pub fn report(frames: &[PowerFrame], now: f64) -> Report {
+    let mut days = Vec::with_capacity(7);
+    let mut start = format::local_midnight(now);
+    let mut end = now;
+    for _ in 0..7 {
+        days.push(usage(frames, start, end));
+        end = start;
+        start = format::local_midnight(start - 1.0);
+    }
+    let week = usage(frames, end, now);
+    let since_unplug = since_unplug(frames).map(|s| (s, usage(frames, s.start, s.end.unwrap_or(now))));
+    let since_full = last_full(frames).filter(|t| now - t > 60.0).map(|t| (t, usage(frames, t, now)));
+    let mut sl = sleeps(frames, now - crate::history::POWER_SPAN, now);
+    sl.reverse();
+    let mut st = discharges(frames, 10.0);
+    st.reverse();
+    Report { now, data_from: frames.first().map(|f| f.t), days, week, since_unplug, since_full, sleeps: sl, discharges: st }
+}
+
+/// Bucketed power series for the charts. Buckets without samples are NaN.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PowerSeries {
+    /// Battery %.
+    pub level: Vec<f32>,
+    /// The machine's draw from the battery (discharging buckets), W.
+    pub draw: Vec<f32>,
+    /// Watts into the battery (charging buckets).
+    pub charge: Vec<f32>,
+    /// Bucket spent mostly on the charger.
+    pub plugged: Vec<bool>,
+    /// Holes in the samples wider than a bucket: (t0, level0, t1, level1, average W asleep).
+    pub gaps: Vec<Gap>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gap {
+    pub t0: f64,
+    pub l0: f32,
+    pub t1: f64,
+    pub l1: f32,
+    /// Suspended for most of the gap, and for how long (s).
+    pub asleep: bool,
+    pub slept: f64,
+    /// Average drain over a suspend on battery, W.
+    pub sleep_w: Option<f64>,
+}
+
+fn gap(a: &PowerFrame, b: &PowerFrame) -> Gap {
+    let s = span(a, b);
+    let asleep = s.known && s.asleep > s.elapsed * 0.5;
+    let sleep_w = (asleep && s.on_battery && b.discharging() && s.asleep >= 600.0).then(|| s.sleep_wh / (s.asleep / 3600.0));
+    Gap { t0: a.t, l0: a.level, t1: b.t, l1: b.level, asleep, slept: if s.known { s.asleep } else { 0.0 }, sleep_w }
+}
+
+/// The hole in the samples around `t` (more than 90 s between the samples either side).
+pub fn gap_at(frames: &[PowerFrame], t: f64) -> Option<Gap> {
+    let i = frames.partition_point(|f| f.t <= t);
+    let (a, b) = (frames.get(i.checked_sub(1)?)?, frames.get(i)?);
+    (b.t - a.t > 90.0).then(|| gap(a, b))
+}
+
+/// Buckets of `n` × `step` seconds ending at `end` (the chart window).
+pub fn series(frames: &[PowerFrame], n: usize, step: f64, end: f64) -> PowerSeries {
+    let start = end - n as f64 * step;
+    let idx = |t: f64| -> Option<usize> {
+        if t > end + 1e-6 || t <= start {
+            return None;
+        }
+        let from_end = ((end - t) / step).floor() as usize;
+        Some(n - 1 - from_end.min(n - 1))
+    };
+    let mut lv = vec![(0.0f64, 0u32); n];
+    let mut dr = vec![(0.0f64, 0u32); n];
+    let mut ch = vec![(0.0f64, 0u32); n];
+    let mut pl = vec![(0u32, 0u32); n];
+    let first = frames.partition_point(|f| f.t <= start).saturating_sub(1);
+    let fr = &frames[first..];
+    for f in fr {
+        let Some(i) = idx(f.t) else { continue };
+        lv[i].0 += f.level as f64;
+        lv[i].1 += 1;
+        if let Some(w) = f.draw() {
+            dr[i].0 += w as f64;
+            dr[i].1 += 1;
+        }
+        if let Some(w) = f.charge_rate() {
+            ch[i].0 += w as f64;
+            ch[i].1 += 1;
+        }
+        if f.plugged() {
+            pl[i].0 += 1;
+        }
+        pl[i].1 += 1;
+    }
+    let avg = |v: Vec<(f64, u32)>| v.into_iter().map(|(s, c)| if c > 0 { (s / c as f64) as f32 } else { f32::NAN }).collect::<Vec<f32>>();
+    let mut gaps = Vec::new();
+    for w in fr.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if b.t - a.t <= step * 1.5 || b.t <= start || a.t > end {
+            continue;
+        }
+        gaps.push(gap(a, b));
+    }
+    PowerSeries { level: avg(lv), draw: avg(dr), charge: avg(ch), plugged: pl.into_iter().map(|(p, c)| c > 0 && p * 2 >= c).collect(), gaps }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: f32 = 40.0;
+
+    /// A sample stream builder: wall clock, boot clock and slept seconds move together.
+    struct Gen {
+        t: f64,
+        up: f64,
+        slept: f64,
+        level: f32,
+        status: BatStatus,
+        ac: bool,
+        screen: Option<bool>,
+        watts: f32,
+        out: Vec<PowerFrame>,
+    }
+
+    impl Gen {
+        fn new(t: f64) -> Gen {
+            Gen { t, up: 1000.0, slept: 0.0, level: 100.0, status: BatStatus::Discharging, ac: false, screen: Some(true), watts: 6.0, out: Vec::new() }
+        }
+        fn emit(&mut self) {
+            self.out.push(PowerFrame {
+                t: self.t,
+                up: self.up,
+                slept: self.slept,
+                level: self.level,
+                status: self.status,
+                watts: Some(self.watts),
+                energy: Some(FULL * self.level / 100.0),
+                full: Some(FULL),
+                ac: Some(self.ac),
+                screen: self.screen,
+                ..Default::default()
+            });
+        }
+        /// `secs` awake in 30 s samples at the current draw (discharging) or charge rate.
+        fn run(&mut self, secs: f64) {
+            let n = (secs / 30.0).round() as usize;
+            for _ in 0..n {
+                self.t += 30.0;
+                self.up += 30.0;
+                let d = self.watts * 30.0 / 3600.0 / FULL * 100.0;
+                match self.status {
+                    BatStatus::Discharging => self.level -= d,
+                    BatStatus::Charging => self.level = (self.level + d).min(100.0),
+                    _ => {}
+                }
+                self.emit();
+            }
+        }
+        /// Suspend for `secs`, losing `pct`.
+        fn sleep(&mut self, secs: f64, pct: f32) {
+            self.t += secs;
+            self.up += secs;
+            self.slept += secs;
+            self.level -= pct;
+            self.emit();
+        }
+        fn plug(&mut self, on: bool) {
+            self.ac = on;
+            self.status = if on { BatStatus::Charging } else { BatStatus::Discharging };
+        }
+    }
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    #[test]
+    fn screen_on_off_and_battery() {
+        let mut g = Gen::new(100_000.0);
+        g.emit();
+        g.run(3600.0); // 1 h screen on at 6 W
+        g.screen = Some(false);
+        g.watts = 3.0;
+        g.run(1800.0); // 30 min screen off at 3 W
+        let u = usage(&g.out, 100_000.0, g.t);
+        // the state of a sample holds until the next one (30 s here)
+        assert!(close(u.screen_on, 3600.0, 30.5), "{}", u.screen_on);
+        assert!(close(u.screen_off, 1800.0, 30.5));
+        assert!(close(u.on_battery, 5400.0, 1.0));
+        assert_eq!((u.asleep, u.no_data, u.on_charger), (0.0, 0.0, 0.0));
+        // 6 Wh + 1.5 Wh = 7.5 Wh = 18.75 % of 40 Wh
+        assert!(close(u.spent_wh, 7.5, 0.01), "{}", u.spent_wh);
+        assert!(close(u.spent_pct, 18.75, 0.05));
+        assert!(close(u.screen_on_w().unwrap(), 6.0, 0.05));
+        assert!(close(u.pct_per_hour().unwrap(), 12.5, 0.05));
+    }
+
+    #[test]
+    fn suspend_gap_goes_to_asleep_with_its_drop() {
+        // measured on the Surface: 4 % in 3 h 48 m asleep, about 0.4 W
+        let mut g = Gen::new(200_000.0);
+        g.level = 60.0;
+        g.emit();
+        g.run(600.0);
+        let before = g.t;
+        g.sleep(3.0 * 3600.0 + 48.0 * 60.0, 4.0);
+        g.run(600.0);
+        let u = usage(&g.out, 200_000.0, g.t);
+        assert!(close(u.asleep, 13680.0, 1.0));
+        assert!(close(u.screen_on, 1200.0, 1.0));
+        assert_eq!(u.no_data, 0.0);
+        assert!(close(u.sleep_pct, 4.0, 0.01), "{}", u.sleep_pct);
+        assert!(close(u.sleep_wh, 1.6, 0.01));
+        assert!(close(u.sleep_w().unwrap(), 0.42, 0.01));
+        let sl = sleeps(&g.out, 0.0, f64::MAX);
+        assert_eq!(sl.len(), 1);
+        assert_eq!(sl[0].t0, before);
+        assert!(close(sl[0].avg_w().unwrap(), 0.42, 0.01));
+        // the lane says so; the chart bridges the hole instead of drawing a draw across it
+        let ev = events(&g.out, 0.0, f64::MAX);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].text, "slept 3h 48m · −4% · 0.4 W");
+        let end = g.out.last().unwrap().t;
+        let s = series(&g.out, 100, 300.0, end);
+        assert_eq!(s.gaps.len(), 1);
+        assert!(s.gaps[0].asleep);
+        assert!(close(s.gaps[0].sleep_w.unwrap(), 0.42, 0.01));
+        assert!(close((s.gaps[0].l0 - s.gaps[0].l1) as f64, 4.0, 0.01));
+        let gp = gap_at(&g.out, before + 3600.0).unwrap();
+        assert!(gp.asleep && close(gp.slept, 13680.0, 1.0) && gp.l0 > gp.l1);
+        assert_eq!(gap_at(&g.out, before - 100.0), None, "between close samples: no gap");
+        let mid = s.draw.len() - 1 - ((end - before - 3600.0) / 300.0) as usize;
+        assert!(s.draw[mid].is_nan(), "no fake draw across the suspend");
+    }
+
+    #[test]
+    fn plug_and_unplug() {
+        let mut g = Gen::new(300_000.0);
+        g.level = 50.0;
+        g.emit();
+        g.run(1800.0);
+        g.plug(true);
+        g.watts = 20.0;
+        g.run(1800.0); // 10 Wh in
+        g.plug(false);
+        g.watts = 6.0;
+        g.run(900.0);
+        let u = usage(&g.out, 300_000.0, g.t);
+        assert!(close(u.on_battery, 2700.0, 31.0));
+        assert!(close(u.on_charger, 1800.0, 31.0));
+        assert!(close(u.charged_wh, 10.0, 0.4), "{}", u.charged_wh);
+        assert_eq!(u.charge_sessions, 1);
+        let ev: Vec<String> = events(&g.out, 0.0, f64::MAX).into_iter().map(|e| e.text).collect();
+        assert!(ev[0].starts_with("charger plugged in · "), "{ev:?}");
+        assert!(ev[1].starts_with("unplugged · "));
+        let s = since_unplug(&g.out).unwrap();
+        assert!(!s.from_data_start && s.end.is_none());
+        assert!(close(s.start, 300_000.0 + 3630.0, 0.1));
+        let s = series(&g.out, 10, 450.0, g.t);
+        assert!(s.plugged[5] && !s.plugged[0] && !s.plugged[9]);
+        assert!(s.charge[5] > 19.0 && s.draw[5].is_nan());
+        assert!(s.draw[0] > 5.9 && s.charge[0].is_nan());
+    }
+
+    #[test]
+    fn recorder_restart_and_reboot_are_no_data() {
+        let mut g = Gen::new(400_000.0);
+        g.emit();
+        g.run(600.0);
+        // nothing recorded for an hour, the machine awake
+        g.t += 3600.0;
+        g.up += 3600.0;
+        g.level -= 15.0;
+        g.emit();
+        g.run(600.0);
+        // reboot: the boot clock starts over
+        g.t += 120.0;
+        g.up = 30.0;
+        g.slept = 0.0;
+        g.emit();
+        g.run(600.0);
+        let u = usage(&g.out, 400_000.0, g.t);
+        assert!(close(u.covered, 1800.0, 1.0), "{}", u.covered);
+        assert!(close(u.no_data, 3720.0, 1.0), "{}", u.no_data);
+        assert_eq!(u.asleep, 0.0);
+        assert!(u.spent_pct < 10.0, "the hole's drop is not counted as use");
+        assert_eq!(usage(&g.out, 400_000.0, 400_000.0 + 300.0).data_from, Some(400_000.0));
+        assert_eq!(usage(&g.out, 300_000.0, 400_300.0).no_data, 100_000.0, "before the first sample: no data");
+    }
+
+    #[test]
+    fn day_boundary_splits_a_span() {
+        let mut g = Gen::new(86_400.0 * 20.0 - 600.0);
+        g.emit();
+        g.run(1200.0);
+        let mid = 86_400.0 * 20.0;
+        let a = usage(&g.out, mid - 86_400.0, mid);
+        let b = usage(&g.out, mid, mid + 86_400.0);
+        assert!(close(a.screen_on, 600.0, 0.01));
+        assert!(close(b.screen_on, 600.0, 0.01));
+        assert!(close(a.spent_wh + b.spent_wh, 2.0, 0.01));
+        // the day before the data begins: all of it is no data
+        assert!(close(a.no_data, 86_400.0 - 600.0, 0.01));
+        assert_eq!(a.data_from, Some(mid - 600.0));
+    }
+
+    #[test]
+    fn clock_jump_uses_the_boot_clock() {
+        let mut g = Gen::new(500_000.0);
+        g.emit();
+        g.run(300.0);
+        // the wall clock jumps forward an hour within one 30 s sample
+        g.t += 3600.0 + 30.0;
+        g.up += 30.0;
+        g.emit();
+        g.run(300.0);
+        let u = usage(&g.out, 500_000.0, g.t);
+        assert!(close(u.screen_on, 630.0, 1.0), "{}", u.screen_on);
+        // and backwards: that span cannot be placed
+        let mut h = Gen::new(600_000.0);
+        h.emit();
+        h.run(300.0);
+        h.t -= 3600.0;
+        h.up += 30.0;
+        h.emit();
+        let v = usage(&h.out, 0.0, 700_000.0);
+        assert!(close(v.screen_on, 300.0, 1.0));
+    }
+
+    #[test]
+    fn sessions_stretches_and_draw() {
+        let mut g = Gen::new(700_000.0);
+        g.plug(true);
+        g.status = BatStatus::Full;
+        g.emit();
+        g.run(300.0);
+        g.plug(false);
+        g.run(3600.0);
+        g.sleep(3600.0, 1.0);
+        g.run(1800.0);
+        g.plug(true);
+        g.run(600.0);
+        let s = since_unplug(&g.out).unwrap();
+        assert!(s.end.is_some(), "on the charger now: the last session");
+        let full = last_full(&g.out).unwrap();
+        assert!(close(full, 700_300.0, 0.1));
+        let st = discharges(&g.out, 10.0);
+        assert_eq!(st.len(), 1);
+        assert!(close(st[0].asleep, 3600.0, 0.1));
+        assert!(close(st[0].awake, 5400.0, 31.0));
+        assert!(close(st[0].awake_w().unwrap(), 6.0, 0.01));
+        let r = report(&g.out, g.t);
+        assert_eq!(r.days.len(), 7);
+        assert_eq!(r.discharges.len(), 1);
+        assert_eq!(r.sleeps.len(), 1);
+        assert!(r.since_unplug.as_ref().unwrap().1.on_battery > 5000.0);
+        assert!(close(r.days.iter().map(|d| d.covered).sum::<f64>(), r.week.covered, 1e-6), "the days add up to the week");
+        // avg draw stops at the suspend
+        let t_mid = 700_000.0 + 300.0 + 3600.0;
+        assert!(close(avg_draw(&g.out, t_mid, 300.0).unwrap() as f64, 6.0, 1e-3));
+        assert_eq!(avg_draw(&g.out, g.t, 300.0), None, "charging: no draw");
+        let p = &g.out[12];
+        assert!(close(time_left(p, 6.0).unwrap(), p.wh().unwrap() / 6.0 * 3600.0, 1.0));
+        assert_eq!(time_left(p, 0.1), None);
+    }
+
+    #[test]
+    fn thresholds_fire_once_on_battery() {
+        let mut g = Gen::new(800_000.0);
+        g.level = 22.0;
+        g.watts = 30.0;
+        g.emit();
+        g.run(900.0);
+        let ev: Vec<(EventKind, String)> = events(&g.out, 0.0, f64::MAX).into_iter().map(|e| (e.kind, e.text)).collect();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_eq!(ev[0].0, EventKind::Warn);
+        assert_eq!(ev[1].0, EventKind::Err);
+    }
+}

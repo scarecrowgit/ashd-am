@@ -1,5 +1,5 @@
-//! The four meter boxes: cpu (per core), mem (+swap, disks), net (per interface), gpu.
-//! All show the moment under the cursor.
+//! The meter boxes: cpu (per core), mem (+swap, disks), net (per interface), gpu, and on a
+//! machine with a battery the battery. All show the moment under the cursor.
 
 use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
 
@@ -12,6 +12,10 @@ use crate::theme::theme;
 
 pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let b = app.s.boxes;
+    let bat = b.bat && m.pseries.is_some();
+    // a laptop without an amdgpu: the battery takes the empty gpu box's place
+    let no_gpu = m.snap.as_ref().is_some_and(|s| s.machine.gpu.is_none());
+    let gpu_box = b.gpu && !(bat && no_gpu);
     div()
         .flex()
         .flex_none()
@@ -22,7 +26,8 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         .when(b.cpu, |d| d.child(kit::grow(cpu(app, m, cx), 2.6)))
         .when(b.mem, |d| d.child(kit::grow(mem(m, cx), 1.45)))
         .when(b.net, |d| d.child(kit::grow(net(app, m, cx), 1.05)))
-        .when(b.gpu, |d| d.child(kit::grow(gpu(m, cx), 0.95)))
+        .when(gpu_box, |d| d.child(kit::grow(gpu(m, cx), 0.95)))
+        .when(bat, |d| d.child(kit::grow(battery(m, cx), 1.2)))
         .into_any_element()
 }
 
@@ -312,3 +317,105 @@ fn gpu(m: &Moment, cx: &Context<AmApp>) -> Div {
                 .child(div().flex().gap(px(4.)).child("fan").child(div().text_color(t.fg).child(format!("{} rpm", g.fan.round() as i32)))),
         )
 }
+
+/// Words for the battery's state at a sample.
+pub fn state_word(p: &PowerFrame) -> &'static str {
+    match p.status {
+        BatStatus::Discharging => "on battery",
+        BatStatus::Charging => "charging",
+        BatStatus::Full => "on charger · full",
+        BatStatus::Held => "on charger · not charging",
+        BatStatus::Unknown if p.plugged() => "on charger",
+        BatStatus::Unknown => "state unknown",
+    }
+}
+
+/// Bar colour for a battery level: warn at 20 %, err at 10 % on battery; ok while charging.
+pub fn level_color(p: &PowerFrame, t: &crate::theme::Theme) -> gpui::Hsla {
+    match p.status {
+        BatStatus::Charging => t.ok,
+        BatStatus::Discharging if p.level <= 10.0 => t.err,
+        BatStatus::Discharging if p.level <= 20.0 => t.warn,
+        _ => t.fg,
+    }
+}
+
+fn battery(m: &Moment, cx: &mut Context<AmApp>) -> gpui::Stateful<Div> {
+    let t = theme(cx).clone();
+    let info = m.snap.as_ref().and_then(|s| s.battery.clone()).unwrap_or_default();
+    let mut header = head("battery", cx).child(mono(info.name.clone(), 10.5, cx).text_color(t.fg_muted)).child(kit::spacer());
+    if let Some(h) = info.health() {
+        header = header.child(mono(format!("health {}%", h.round() as i32), 10.5, cx).text_color(t.fg_muted));
+    }
+    let bx = kit::panel_box(cx).id("battery-box").cursor_pointer().on_click(cx.listener(|app, _, w, cx| app.apply(crate::keymap::Action::Battery, w, cx)));
+    let Some(p) = m.power.clone() else {
+        // in a hole: say what the samples either side tell
+        let Some(g) = m.pgap else {
+            return bx.child(header).child(mono("no battery sample at this moment", 10.5, cx).text_color(t.fg_muted));
+        };
+        let what = if g.asleep { format!("asleep {}", format::dur(g.slept)) } else { format!("no data for {}", format::dur(g.t1 - g.t0)) };
+        let mut b = bx
+            .child(header)
+            .child(div().flex().items_end().gap(px(8.)).child(mono(what, 15., cx).font_weight(FontWeight::MEDIUM)))
+            .child(mono(
+                format!("{}% → {}%  ({} → {})", g.l0.round() as i32, g.l1.round() as i32, format::clock(g.t0, format::ClockFmt::Hm), format::clock(g.t1, format::ClockFmt::Hm)),
+                10.5,
+                cx,
+            ));
+        if let Some(w) = g.sleep_w {
+            b = b.child(mono(format!("{} W average drain asleep", format::watts(w)), 10.5, cx).text_color(t.fg_muted));
+        }
+        return b;
+    };
+    let mono_row = |k: &str, v: String, rest: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .overflow_hidden()
+            .child(label(k, cx).w(px(46.)))
+            .child(mono(v, 11., cx).flex_none())
+            .child(mono(rest, 10.5, cx).text_color(t.fg_muted).overflow_hidden().text_ellipsis())
+    };
+    // time left (or to full) at the 5-minute average, else at the reading
+    let rate = match p.status {
+        BatStatus::Discharging => m.avg_draw.or(p.watts),
+        BatStatus::Charging => p.watts,
+        _ => None,
+    };
+    let left = rate.and_then(|w| power::time_left(&p, w)).map(|s| match p.status {
+        BatStatus::Charging => format!("full in {}", format::dur(s)),
+        _ => format!("{} left", format::dur(s)),
+    });
+    let mut body = bx
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .child(mono(format!("{}%", p.level.round() as i32), 22., cx).font_weight(FontWeight::MEDIUM).when(p.discharging() && p.level <= 20.0, |d| d.text_color(level_color(&p, &t))))
+                .child(mono(state_word(&p), 10.5, cx).text_color(t.fg_muted).pb(px(3.)))
+                .child(kit::spacer())
+                .children(left.map(|l| mono(l, 11., cx).pb(px(3.)))),
+        )
+        .child(div().flex().child(bar(p.level / 100.0, 5., level_color(&p, &t), cx)));
+    // watts: the machine's draw on battery, the charge rate on the charger; never a sum
+    match (p.draw(), p.charge_rate()) {
+        (Some(w), _) => {
+            let avg = m.avg_draw.map(|a| format!("avg {} · 5 min", format::watts(a as f64))).unwrap_or_default();
+            body = body.child(mono_row("draw", format!("{} W", format::watts(w as f64)), avg));
+        }
+        (_, Some(w)) => body = body.child(mono_row("charge", format!("{} W", format::watts(w as f64)), "into battery".into())),
+        _ => {}
+    }
+    if let Some(pk) = p.pkg_w {
+        // RAPL: a part of the draw on battery; on the charger the total is not measured
+        let whose = if p.discharging() { "of it, CPU pkg" } else { "CPU package" };
+        body = body.child(mono_row("cpu", format!("{} W", format::watts(pk as f64)), whose.into()));
+    }
+    body
+}
+
+use crate::model::{BatStatus, PowerFrame};
+use crate::power;

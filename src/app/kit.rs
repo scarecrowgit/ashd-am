@@ -97,7 +97,7 @@ pub fn panel_box(cx: &App) -> Div {
 }
 
 /// Set an arbitrary flex-grow with basis 0 (GPUI only has flex_1/flex_grow()=1).
-pub fn grow(mut d: Div, g: f32) -> Div {
+pub fn grow<E: Styled>(mut d: E, g: f32) -> E {
     d.style().flex_grow = Some(g);
     d.style().flex_shrink = Some(1.0);
     d.style().flex_basis = Some(px(0.).into());

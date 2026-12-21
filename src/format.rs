@@ -222,6 +222,51 @@ pub fn short_cpu_model(s: &str) -> String {
     s.trim().to_string()
 }
 
+/// Watts for a readout: one decimal under 10, whole watts above (`6.2`, `14`, `0.4`).
+pub fn watts(w: f64) -> String {
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    if w < 9.95 { format!("{w:.1}") } else { format!("{:.0}", w.min(9999.0)) }
+}
+
+/// A span of time for battery figures: `3h 48m`, `42m`, `<1m`, `2d 03h`.
+pub fn dur(sec: f64) -> String {
+    let s = sec.max(0.0);
+    if s < 60.0 {
+        return if s < 30.0 { "<1m".into() } else { "1m".into() };
+    }
+    let mins = ((s + 30.0) / 60.0) as u64;
+    let (d, h, m) = (mins / 1440, (mins % 1440) / 60, mins % 60);
+    if d > 0 {
+        format!("{d}d {h:02}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Local midnight at or before `t` (honours TZ and DST through libc).
+pub fn local_midnight(t: f64) -> f64 {
+    let tt = t.floor() as libc::time_t;
+    // SAFETY: localtime_r / mktime only touch the tm we own.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&tt, &mut tm);
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        let m = libc::mktime(&mut tm);
+        if m == -1 { t - (t.rem_euclid(86400.0)) } else { m as f64 }
+    }
+}
+
+/// Short weekday + day for a table row: `Thu 23`.
+pub fn weekday_day(t: f64) -> String {
+    let l = local(t);
+    format!("{} {}", DAYS[l.wday as usize % 7], l.day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +334,28 @@ mod tests {
         assert_eq!(clock_of(l, ClockFmt::Hms), "09:05:07");
         assert_eq!(clock_of(l, ClockFmt::Hm), "09:05");
         assert_eq!(clock_of(l, ClockFmt::DayHm), "Thu 09:05");
+    }
+
+    #[test]
+    fn battery_units() {
+        assert_eq!(watts(6.162), "6.2");
+        assert_eq!(watts(14.8), "15");
+        assert_eq!(watts(9.96), "10");
+        assert_eq!(watts(-1.0), "0.0");
+        assert_eq!(watts(f64::NAN), "0.0");
+        assert_eq!(dur(3.0 * 3600.0 + 48.0 * 60.0), "3h 48m");
+        assert_eq!(dur(42.0 * 60.0), "42m");
+        assert_eq!(dur(10.0), "<1m");
+        assert_eq!(dur(2.0 * 86400.0 + 3.0 * 3600.0), "2d 03h");
+    }
+
+    #[test]
+    fn midnight_is_a_local_day_start() {
+        let t = 1_797_510_801.0;
+        let m = local_midnight(t);
+        assert!(m <= t && t - m < 86400.0 + 3600.0);
+        let l = local(m);
+        assert_eq!((l.hour, l.min, l.sec), (0, 0, 0));
+        assert_eq!(local_midnight(m), m);
     }
 }

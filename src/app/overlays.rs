@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, Stateful, div, pre
 use super::kit::{self, check, keycap, label, mono, sans};
 use super::{AmApp, Moment};
 use crate::columns::{self, ColId};
-use crate::keymap::{Action, HELP, Modal, PromptKind};
+use crate::keymap::{Action, HELP, HELP_BATTERY, Modal, PromptKind};
 use crate::settings::{CpuStyle, DISPLAY_OPTS, INTERVALS, PRESETS};
 use crate::sys::act::{SIGNALS, signal_name};
 use crate::theme::{ThemeName, alpha, palette, theme};
@@ -92,7 +92,15 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         }))
         .child(kit::spacer())
         .child(
-            mono("←→ cursor · ⇧←→ ×10 · { } range · ↑↓ select · H K threads · u user · P M T sort · I invert · l e s x a i panels", 10., cx)
+            mono(
+                if app.has_battery() {
+                    "←→ cursor · ⇧←→ ×10 · { } range · ↑↓ select · H K threads · u user · P M T sort · I invert · l e s x a i panels · B battery"
+                } else {
+                    "←→ cursor · ⇧←→ ×10 · { } range · ↑↓ select · H K threads · u user · P M T sort · I invert · l e s x a i panels"
+                },
+                10.,
+                cx,
+            )
                 .text_color(t.fg_muted)
                 .overflow_hidden(),
         )
@@ -119,7 +127,7 @@ pub fn toast(app: &AmApp, cx: &Context<AmApp>) -> Option<AnyElement> {
     )
 }
 
-fn dialog(title: &str, hint: &str, width: f32, cx: &mut Context<AmApp>) -> Div {
+pub(super) fn dialog(title: &str, hint: &str, width: f32, cx: &mut Context<AmApp>) -> Div {
     let t = theme(cx).clone();
     div().w(px(width)).bg(t.surface).border_1().border_color(t.accent).rounded(t.radius).flex().flex_col().occlude().child(
         div()
@@ -150,7 +158,8 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
     let body = match which {
         Modal::Kill => kill(app, m, cx),
         Modal::Setup => setup(app, cx),
-        Modal::Help => help(cx),
+        Modal::Help => help(app.has_battery(), cx),
+        Modal::Battery => super::battery::view(app, m, cx),
         Modal::User => user(app, m, cx),
         Modal::Sort => sort(app, cx),
     };
@@ -320,10 +329,11 @@ fn sort(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
     dialog("Sort by", "↑↓ Enter · Esc", 320., cx).child(div().p(px(6.)).flex().flex_col().children(items))
 }
 
-fn help(cx: &mut Context<AmApp>) -> Div {
+fn help(battery: bool, cx: &mut Context<AmApp>) -> Div {
     let t = theme(cx).clone();
     let mut grid = div().p(px(16.)).flex().flex_wrap().gap_y(px(18.));
-    for (section, keys) in HELP {
+    let sections = HELP.iter().chain(battery.then_some(&HELP_BATTERY));
+    for (section, keys) in sections {
         grid = grid.child(div().w(relative_third()).pr(px(24.)).flex().flex_col().gap(px(4.)).child(label(section, cx).mb(px(4.))).children(keys.iter().map(
             |(k, what)| {
                 div()
@@ -478,6 +488,10 @@ fn setup_meters(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
         (crate::keymap::Box_::Gpu, b.gpu, "GPU · VRAM · power · clock", "4"),
         (crate::keymap::Box_::Hist, b.hist, "History charts · event lane", "5"),
     ];
+    let rows: Vec<_> = rows
+        .into_iter()
+        .chain(app.has_battery().then_some((crate::keymap::Box_::Bat, b.bat, "Battery · level, draw, time left · battery charts", "6")))
+        .collect();
     let styles = div().flex().gap(px(2.)).p(px(2.)).border_1().border_color(t.line).children(
         [CpuStyle::Bar, CpuStyle::Text, CpuStyle::Graph].into_iter().enumerate().map(|(i, s)| {
             let on = app.s.cpu_style == s;

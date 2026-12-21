@@ -99,7 +99,10 @@ pub fn toolbar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let s2 = t.surface_2;
 
     let boxes = app.s.boxes;
-    let box_list = [("cpu", "1", boxes.cpu), ("mem", "2", boxes.mem), ("net", "3", boxes.net), ("gpu", "4", boxes.gpu), ("history", "5", boxes.hist)];
+    let mut box_list = vec![("cpu", "1", boxes.cpu), ("mem", "2", boxes.mem), ("net", "3", boxes.net), ("gpu", "4", boxes.gpu), ("history", "5", boxes.hist)];
+    if app.has_battery() {
+        box_list.push(("battery", "6", boxes.bat));
+    }
 
     div()
         .h(px(48.))
@@ -197,8 +200,14 @@ pub fn toolbar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
         .child(div().flex().gap(px(4.)).children(box_list.into_iter().enumerate().map(|(i, (name, key, on))| {
             kit::tool_button(("box", i), Some(key), name, if on { t.accent } else { t.line }, if on { t.fg } else { t.fg_muted }, cx).on_click(cx.listener(
                 move |app, _, window, cx| {
-                    let b =
-                        [crate::keymap::Box_::Cpu, crate::keymap::Box_::Mem, crate::keymap::Box_::Net, crate::keymap::Box_::Gpu, crate::keymap::Box_::Hist][i];
+                    let b = [
+                        crate::keymap::Box_::Cpu,
+                        crate::keymap::Box_::Mem,
+                        crate::keymap::Box_::Net,
+                        crate::keymap::Box_::Gpu,
+                        crate::keymap::Box_::Hist,
+                        crate::keymap::Box_::Bat,
+                    ][i];
                     app.apply(crate::keymap::Action::ToggleBox(b), window, cx)
                 },
             ))

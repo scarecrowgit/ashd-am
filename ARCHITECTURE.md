@@ -13,6 +13,14 @@ history" board; its colours are the Ash theme.
 (same as ashd-fm). `ASHD_AM_PCI_IDS` (set by shell.nix and the Nix package) points at
 hwdata's `pci.ids` for the GPU's marketing name.
 
+Test seams (read once at start; for development on a machine without a battery):
+
+| variable | replaces | |
+|---|---|---|
+| `ASHD_AM_POWER_SUPPLY_ROOT` | `/sys/class/power_supply` | a directory of fake supplies with the same files (`type`, `status`, `capacity`, `energy_*` or `charge_*`, `power_now` or `current_now`, `voltage_now`, `cycle_count`, `online`) |
+| `ASHD_AM_RAPL` | `/run/ashd-power/rapl.json` | `{"t_ms":…,"package_w":…,"cores_w":…,"gpu_w":…,"psys_w":…\|null}`; stale after 15 s |
+| `ASHD_AM_DRM_ROOT` | `/sys/class/drm` | connectors `cardN-eDP-1/dpms` (`On` / `Off`) |
+
 ## Threads and data flow
 
     sampler thread ── reads /proc, /sys every interval (100 ms … 5 s)
@@ -20,6 +28,9 @@ hwdata's `pci.ids` for the GPU's marketing name.
         ├─ Arc<RwLock<History>>  ← writes a frame every 2 s / 10 s (brief write lock)
         ├─ Store (flock'd)       ← appends 10 s frames, rollups, events (outside the lock)
         └─ smol channel (bounded 2) → Arc<Snapshot> → UI
+        └─ every 2 s: battery, mains, panel dpms, RAPL → PowerFrame → History (2 s tier);
+           every 10 s → the 8-day tier and power.jsonl (when it holds power.lock)
+    `--record-power` ── its own loop: PowerFrame every 30 s (clock-aligned) → power.jsonl
     UI thread (GPUI) ── renders the latest Snapshot (live) or reads History under a read
         lock for the moment under the cursor (table, totals, bucketed series; cached per
         window and history version). Detail-panel reads (/proc/<pid>/fd, environ, locks,
@@ -36,8 +47,9 @@ Pure (unit-tested, no display):
 | `format.rs` | number/time formatting (`31.3G`, TIME+, uptime, clocks, cpu lists) |
 | `sys/procfs.rs` | parsers for every /proc and /sys file used |
 | `model.rs` | `ProcRow`, `SysFrame`, `Snapshot`, `Event`, `IoPrio` |
-| `history.rs` | the time machine: sys frames (24 h), 5-min rollups (7 d), per-process tiers (keyframe + delta encoded; 2 s × 1 h, 10 s × 24 h), metas, events, bucketing (`Window`, `sys_series`, `proc_series`, `rows_at`) |
-| `store.rs` | jsonl persistence, trimming, single-writer lock |
+| `history.rs` | the time machine: sys frames (24 h), 5-min rollups (7 d), per-process tiers (keyframe + delta encoded; 2 s × 1 h, 10 s × 24 h), metas, events, power samples (2 s × 1 h, 10 s / 30 s × 8 d), bucketing (`Window`, `sys_series`, `proc_series`, `rows_at`) |
+| `power.rs` | battery accounting over power samples: spans between samples (boot clock for elapsed time, BOOTTIME − MONOTONIC for time asleep, > 3 min awake without a sample or a reboot = no data), usage per period, sessions since unplug / full, suspends, discharges, average draw, time left, derived lane events, chart series with gaps |
+| `store.rs` | jsonl persistence, trimming, single-writer locks (`lock` for sys / events, `power.lock` for `power.jsonl`) |
 | `table.rs` | hide / user / filter (`!regex`) / sort / tree with folding, search, tag-with-children |
 | `columns.rs` | column definitions, sort order, screens |
 | `keymap.rs` | every key → `Action` per mode (main, prompt, dialogs), the help text |
@@ -45,13 +57,32 @@ Pure (unit-tested, no display):
 | `theme.rs` | palettes from the embedded `assets/tokens.json`; state-file path |
 
 System access: `sys/process.rs` (all processes / threads), `sys/system.rs` (sensors,
-mounts, interfaces, amdgpu sysfs, machine facts), `sys/inspect.rs` (detail panel reads),
+mounts, interfaces, amdgpu sysfs, machine facts, `PowerSources`: the system battery and mains
+found by `type`, the internal panel by connector name, the RAPL file), `sys/inspect.rs` (detail panel reads),
 `sys/act.rs` (kill, renice, affinity, ioprio, pkexec, strace), `sampler.rs` (the thread,
 rates, event detectors).
 
 GPUI: `app/mod.rs` (`AmApp`: state, `Moment` = what is on screen, action handling),
-`app/{top,meters,charts,procs,detail,overlays}.rs` (regions), `app/paint.rs` (canvas
+`app/{top,meters,charts,procs,detail,overlays,battery}.rs` (regions; `battery.rs` is the
+`B` view), `app/paint.rs` (canvas
 lines/areas), `app/kit.rs` (small styled pieces).
+
+## Battery
+
+Everything battery-related appears only when `PowerSources` finds a system battery (`type`
+Battery, `scope` not Device): a desktop gets no box, chart rows, toolbar button, key hint,
+help section or `power.jsonl`.
+
+On disk, `power.jsonl` holds one `PowerFrame` per line (`t`, `up` CLOCK_BOOTTIME, `sl`
+seconds suspended since boot, `l` %, `s` status, optional `w` W, `e` / `ef` Wh, `ac`, `scr`,
+`pk` / `co` / `gp` RAPL W). It was added after the other files and the sys / event lines did
+not change, so an older store loads as before, just without battery history. Its own lock
+lets the light recorder and the app take turns without writing a sample twice.
+
+Wording: on battery the battery's `power_now` is the whole machine's **draw**; on the charger
+it is the **charge rate** into the battery and there is no measured total. RAPL's package is
+shown as a part of the draw on battery and alone on the charger. `psys` is read but never
+shown (on the Surface Laptop 4 it reads about half the battery's draw).
 
 ## Theme
 
@@ -67,3 +98,8 @@ for the session. Views use `theme(cx)` fields; the mock's extra greys (#7A776F, 
 - open files, environment, locks, affinity and i/o priority are live data even when the
   cursor is in the past; per-process history does not include threads
 - per-process GPU % comes from DRM fdinfo, so only your own processes have it
+- only the first system battery is read (no dual-battery laptops); the screen-on time comes
+  from the internal panel's DRM `dpms`, so an external monitor with the lid closed counts as
+  "screen off"
+- the state of a sample holds until the next one, so with `--record-power 30` screen and
+  plug changes are placed within 30 s

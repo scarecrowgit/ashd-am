@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::procfs;
 use crate::format;
-use crate::model::{GpuInfo, GpuPoint, IfaceInfo, Machine};
+use crate::model::{BatteryInfo, GpuInfo, GpuPoint, IfaceInfo, Machine, Rapl};
 
 fn read(p: impl AsRef<Path>) -> Option<String> {
     fs::read_to_string(p).ok()
@@ -323,6 +323,98 @@ impl Gpu {
     }
 }
 
+// ── power: battery, mains, internal panel, RAPL ───────────────────────────────────────────
+
+fn env_path(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default))
+}
+
+/// `ASHD_AM_POWER_SUPPLY_ROOT` (a fake tree for tests), else `/sys/class/power_supply`.
+pub fn supply_root() -> PathBuf {
+    env_path("ASHD_AM_POWER_SUPPLY_ROOT", "/sys/class/power_supply")
+}
+
+/// `ASHD_AM_RAPL`, else `/run/ashd-power/rapl.json` (written by a root helper, if any).
+pub fn rapl_path() -> PathBuf {
+    env_path("ASHD_AM_RAPL", "/run/ashd-power/rapl.json")
+}
+
+/// `ASHD_AM_DRM_ROOT`, else `/sys/class/drm`.
+pub fn drm_root() -> PathBuf {
+    env_path("ASHD_AM_DRM_ROOT", "/sys/class/drm")
+}
+
+/// The RAPL file is treated as absent when older than this (the helper stopped).
+pub const RAPL_STALE_MS: u64 = 15_000;
+
+/// Where the power readings live on this machine (found by type, never by name).
+pub struct PowerSources {
+    root: PathBuf,
+    battery: Option<PathBuf>,
+    mains: Vec<PathBuf>,
+    panel: Option<PathBuf>,
+    rapl: PathBuf,
+    scanned: std::time::Instant,
+}
+
+impl PowerSources {
+    pub fn find() -> PowerSources {
+        let mut p = PowerSources {
+            root: supply_root(),
+            battery: None,
+            mains: Vec::new(),
+            panel: None,
+            rapl: rapl_path(),
+            scanned: std::time::Instant::now(),
+        };
+        p.scan();
+        p
+    }
+
+    fn scan(&mut self) {
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&self.root).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        dirs.sort();
+        let get = |d: &Path, f: &str| read(d.join(f));
+        self.mains = dirs.iter().filter(|d| get(d, "type").is_some_and(|t| t.trim() == "Mains")).cloned().collect();
+        self.battery = dirs
+            .into_iter()
+            .find(|d| get(d, "type").is_some_and(|t| procfs::is_system_battery(&t, get(d, "scope").as_deref(), get(d, "present").as_deref())));
+        let mut conns: Vec<PathBuf> = fs::read_dir(drm_root())
+            .map(|d| d.flatten().filter(|e| procfs::is_panel_connector(&e.file_name().to_string_lossy())).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        conns.sort();
+        self.panel = conns.into_iter().next();
+        self.scanned = std::time::Instant::now();
+    }
+
+    /// The system battery now. A machine without one rescans once a minute (hotplug).
+    pub fn battery(&mut self) -> Option<BatteryInfo> {
+        if self.battery.is_none() && self.scanned.elapsed() > std::time::Duration::from_secs(60) {
+            self.scan();
+        }
+        let dir = self.battery.clone()?;
+        let ac = (!self.mains.is_empty()).then(|| self.mains.iter().any(|m| read(m.join("online")).is_some_and(|o| o.trim() == "1")));
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let b = procfs::parse_battery(&name, |f| read(dir.join(f)), ac);
+        if b.is_none() {
+            // gone (or unreadable): look again next time
+            self.battery = None;
+        }
+        b
+    }
+
+    /// The internal panel's state (`None`: no internal panel, or unreadable).
+    pub fn screen(&self) -> Option<bool> {
+        read(self.panel.as_ref()?.join("dpms")).and_then(|s| procfs::parse_dpms(&s))
+    }
+
+    /// The RAPL split, if the helper's file exists and is fresh at `now_ms`.
+    pub fn rapl(&self, now_ms: u64) -> Option<Rapl> {
+        let r = procfs::parse_rapl(&read(&self.rapl)?)?;
+        (now_ms.abs_diff(r.t_ms) <= RAPL_STALE_MS).then_some(r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +426,32 @@ mod tests {
         assert_eq!(pci_lookup(text, "1002", "747E").as_deref(), Some("RX 7700 XT"));
         assert_eq!(pci_lookup(text, "10de", "73ef").as_deref(), Some("Other"));
         assert_eq!(pci_lookup(text, "1002", "ffff"), None);
+    }
+
+    #[test]
+    fn power_sources_in_a_fake_tree() {
+        let dir = std::env::temp_dir().join(format!("ashd-am-ps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let w = |p: &str, f: &str, v: &str| {
+            fs::create_dir_all(dir.join(p)).unwrap();
+            fs::write(dir.join(p).join(f), format!("{v}\n")).unwrap();
+        };
+        w("hidpp_battery_0", "type", "Battery");
+        w("hidpp_battery_0", "scope", "Device");
+        w("hidpp_battery_0", "capacity", "40");
+        w("ADP1", "type", "Mains");
+        w("ADP1", "online", "1");
+        w("BAT1", "type", "Battery");
+        w("BAT1", "capacity", "41");
+        w("BAT1", "status", "Charging");
+        let mut p = PowerSources { root: dir.clone(), battery: None, mains: Vec::new(), panel: None, rapl: dir.join("rapl.json"), scanned: std::time::Instant::now() };
+        p.scan();
+        let b = p.battery().unwrap();
+        assert_eq!((b.name.as_str(), b.level, b.ac), ("BAT1", 41.0, Some(true)));
+        assert_eq!(p.screen(), None, "no panel: unknown, not off");
+        fs::write(dir.join("rapl.json"), r#"{"t_ms":1000,"package_w":3,"cores_w":2,"gpu_w":0.1,"psys_w":null}"#).unwrap();
+        assert!(p.rapl(1000 + RAPL_STALE_MS).is_some());
+        assert!(p.rapl(1001 + RAPL_STALE_MS).is_none(), "stale");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

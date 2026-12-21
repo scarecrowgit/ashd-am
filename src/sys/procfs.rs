@@ -440,6 +440,86 @@ pub fn fd_mode(fdinfo: &str) -> char {
     }
 }
 
+// ── power supplies, RAPL, panel ─────────────────────────────────────────────────────────
+
+/// Is a `/sys/class/power_supply/<x>` the system battery? `type == Battery`, not a
+/// peripheral (`scope == Device`: a mouse), not absent (`present == 0`).
+pub fn is_system_battery(typ: &str, scope: Option<&str>, present: Option<&str>) -> bool {
+    typ.trim() == "Battery" && scope.map(str::trim) != Some("Device") && present.map(str::trim) != Some("0")
+}
+
+/// One battery directory, read through `get(file)` (contents of that sysfs file). Handles
+/// both `energy_*` (µWh) / `power_now` (µW) and `charge_*` (µAh) / `current_now` (µA) × V.
+/// `ac` is the mains state (`None`: no mains supply).
+pub fn parse_battery(name: &str, get: impl Fn(&str) -> Option<String>, ac: Option<bool>) -> Option<crate::model::BatteryInfo> {
+    use crate::model::{BatStatus, BatteryInfo};
+    let micro = |f: &str| get(f).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).map(|v| v / 1e6);
+    let volts = micro("voltage_now").filter(|v| *v > 0.0);
+    let energy = |e: &str, c: &str| micro(e).or_else(|| Some(micro(c)? * volts?)).map(|v| v as f32).filter(|v| *v >= 0.0);
+    let (now, full, design) = (energy("energy_now", "charge_now"), energy("energy_full", "charge_full"), energy("energy_full_design", "charge_full_design"));
+    let level = get("capacity").and_then(|c| c.trim().parse::<f32>().ok()).map(|c| c.clamp(0.0, 100.0)).or_else(|| {
+        let (n, f) = (now?, full?);
+        (f > 0.0).then(|| (n / f * 100.0).clamp(0.0, 100.0))
+    })?;
+    let status = match get("status").as_deref().map(str::trim) {
+        Some("Charging") => BatStatus::Charging,
+        Some("Discharging") => BatStatus::Discharging,
+        Some("Full") => BatStatus::Full,
+        Some("Not charging") if ac == Some(true) => BatStatus::Held,
+        // "Not charging" off the charger is the battery feeding the machine
+        Some("Not charging") => BatStatus::Discharging,
+        _ => BatStatus::Unknown,
+    };
+    // some firmware reports a signed value (negative while discharging)
+    let watts = micro("power_now").or_else(|| Some(micro("current_now")? * volts?)).map(|w| w.abs() as f32).filter(|w| w.is_finite() && *w < 500.0);
+    let cycles = get("cycle_count").and_then(|c| c.trim().parse::<u32>().ok()).filter(|c| *c > 0);
+    Some(BatteryInfo { name: name.to_string(), level, status, watts, energy: now, full, design, cycles, volts: volts.map(|v| v as f32), ac })
+}
+
+/// No machine draws more than this from one RAPL domain; a sample above it is a broken
+/// helper and is dropped whole.
+pub const RAPL_MAX_W: f32 = 500.0;
+
+/// The number (or `null`) after `"key":` in a flat JSON object.
+fn json_num(text: &str, key: &str) -> Option<Option<f64>> {
+    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    let v = rest[..end].trim();
+    if v == "null" {
+        return Some(None);
+    }
+    v.parse::<f64>().ok().filter(|x| x.is_finite()).map(Some)
+}
+
+/// `{"t_ms":…,"package_w":…,"cores_w":…,"gpu_w":…,"psys_w":…|null}`.
+pub fn parse_rapl(text: &str) -> Option<crate::model::Rapl> {
+    let num = |k: &str| json_num(text, k).flatten().map(|v| v.max(0.0) as f32);
+    let r = crate::model::Rapl {
+        t_ms: json_num(text, "t_ms").flatten()? as u64,
+        package: num("package_w")?,
+        cores: num("cores_w")?,
+        gpu: num("gpu_w")?,
+        psys: num("psys_w"),
+    };
+    [Some(r.package), Some(r.cores), Some(r.gpu), r.psys].into_iter().flatten().all(|w| w <= RAPL_MAX_W).then_some(r)
+}
+
+/// A DRM connector of a built-in panel (`card1-eDP-1`, `card0-LVDS-1`, `card0-DSI-1`).
+pub fn is_panel_connector(name: &str) -> bool {
+    let Some((card, conn)) = name.split_once('-') else { return false };
+    card.starts_with("card") && ["eDP-", "LVDS-", "DSI-"].iter().any(|p| conn.starts_with(p))
+}
+
+/// A connector's `dpms`: `On` → on; `Off` / `Standby` / `Suspend` → off.
+pub fn parse_dpms(s: &str) -> Option<bool> {
+    match s.trim() {
+        "On" => Some(true),
+        "Off" | "Standby" | "Suspend" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +638,82 @@ mod tests {
         assert_eq!(fd_mode("pos:\t0\nflags:\t02100002\n"), 'u');
         assert_eq!(fd_mode("flags:\t0100000\n"), 'r');
         assert_eq!(fd_mode("flags:\t01\n"), 'w');
+    }
+
+    fn files(kv: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = kv.iter().map(|(k, v)| (k.to_string(), format!("{v}\n"))).collect();
+        move |f: &str| m.get(f).cloned()
+    }
+
+    #[test]
+    fn surface_battery_fixture() {
+        use crate::model::BatStatus;
+        // BAT1 of the Surface Laptop 4 as found: energy in µWh, power in µW
+        let bat = files(&[
+            ("type", "Battery"),
+            ("status", "Discharging"),
+            ("capacity", "47"),
+            ("power_now", "6162000"),
+            ("voltage_now", "8122000"),
+            ("energy_now", "18071500"),
+            ("energy_full", "37800000"),
+            ("energy_full_design", "45800000"),
+            ("cycle_count", "251"),
+        ]);
+        let b = parse_battery("BAT1", &bat, Some(false)).unwrap();
+        assert_eq!((b.level, b.status, b.cycles), (47.0, BatStatus::Discharging, Some(251)));
+        assert!((b.watts.unwrap() - 6.162).abs() < 1e-4);
+        assert!((b.energy.unwrap() - 18.0715).abs() < 1e-4);
+        assert!((b.health().unwrap() - 82.53).abs() < 0.01);
+        assert!((b.volts.unwrap() - 8.122).abs() < 1e-4);
+        // "Not charging": held on the charger, or the battery feeding the machine off it
+        let held = files(&[("status", "Not charging"), ("capacity", "80")]);
+        assert_eq!(parse_battery("B", &held, Some(true)).unwrap().status, BatStatus::Held);
+        assert_eq!(parse_battery("B", &held, Some(false)).unwrap().status, BatStatus::Discharging);
+        assert_eq!(parse_battery("B", files(&[("status", "Full"), ("capacity", "100"), ("cycle_count", "0")]), Some(true)).unwrap().cycles, None);
+        assert!(parse_battery("B", files(&[("status", "Charging")]), None).is_none(), "no level, no battery");
+    }
+
+    #[test]
+    fn charge_and_current_variant() {
+        let bat = files(&[("status", "Discharging"), ("voltage_now", "12000000"), ("current_now", "-500000"), ("charge_now", "2000000"), ("charge_full", "4000000")]);
+        let b = parse_battery("CMB0", bat, None).unwrap();
+        assert_eq!(b.level, 50.0);
+        assert!((b.watts.unwrap() - 6.0).abs() < 1e-4);
+        assert!((b.energy.unwrap() - 24.0).abs() < 1e-4);
+        assert_eq!(b.ac, None);
+        assert!(parse_battery("X", files(&[("capacity", "5"), ("power_now", "900000000")]), None).unwrap().watts.is_none(), "absurd watts dropped");
+    }
+
+    #[test]
+    fn supply_kinds() {
+        assert!(is_system_battery("Battery\n", None, None));
+        assert!(is_system_battery("Battery", Some("System"), Some("1")));
+        assert!(!is_system_battery("Battery", Some("Device\n"), None), "a wireless mouse");
+        assert!(!is_system_battery("Battery", None, Some("0")));
+        assert!(!is_system_battery("Mains", None, None));
+    }
+
+    #[test]
+    fn rapl_file() {
+        let r = parse_rapl(r#"{"t_ms":1797510801560,"package_w":2.966,"cores_w":1.626,"gpu_w":0.064,"psys_w":8.201}"#).unwrap();
+        assert_eq!((r.t_ms, r.package, r.cores, r.gpu, r.psys), (1797510801560, 2.966, 1.626, 0.064, Some(8.201)));
+        assert_eq!(parse_rapl(r#"{"t_ms": 1, "package_w": 3.5, "cores_w": 1.25, "gpu_w": 0.5, "psys_w": null}"#).unwrap().psys, None);
+        assert_eq!(parse_rapl(r#"{"t_ms": 1, "package_w": 2}"#), None);
+        assert_eq!(parse_rapl("garbage"), None);
+        assert_eq!(parse_rapl(r#"{"t_ms":1,"package_w":28,"cores_w":20,"gpu_w":3,"psys_w":900}"#), None, "one absurd field drops the sample");
+    }
+
+    #[test]
+    fn panel_connectors_and_dpms() {
+        assert!(is_panel_connector("card1-eDP-1"));
+        assert!(is_panel_connector("card0-LVDS-1"));
+        assert!(is_panel_connector("card0-DSI-1"));
+        assert!(!is_panel_connector("card1-DP-1"));
+        assert!(!is_panel_connector("card1-HDMI-A-1"));
+        assert!(!is_panel_connector("renderD128"));
+        assert_eq!(parse_dpms("On\n"), Some(true));
+        assert_eq!(parse_dpms("Off\n"), Some(false));
+        assert_eq!(parse_dpms(""), None);
     }
 }

@@ -1,6 +1,9 @@
 //! History charts: event lane, cpu / memory / gpu / network / disk over the range with
 //! the selected process overlaid in the accent colour, time ticks, the cursor, and the
-//! scrubber. Hover previews a moment, click pins it.
+//! scrubber. Hover previews a moment, click pins it. On a machine with a battery two more
+//! rows: the charge level and the power (draw from the battery, or the charge rate), with
+//! time on the charger tinted and holes in the samples (suspend, nothing recording) bridged
+//! by a dashed line instead of an invented draw.
 
 use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Window, canvas, div, prelude::*, px, relative};
 
@@ -9,7 +12,8 @@ use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format;
 use crate::history::ProcSeries;
-use crate::model::EventKind;
+use crate::model::{BatStatus, EventKind};
+use crate::power::{self, PowerSeries};
 use crate::theme::{alpha, theme};
 
 const LABEL_W: f32 = 132.;
@@ -203,6 +207,13 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
                 }),
         );
     }
+    if app.s.boxes.bat
+        && let Some(ps) = m.pseries.clone()
+    {
+        let (l, p) = battery_rows(m, &ps, cx);
+        labels = labels.children(l);
+        plots = plots.children(p);
+    }
     let probe = app.chart_probe.clone();
     let mouse = app.s.display.mouse;
     plots = plots.child(paint::bounds_probe(probe.clone())).when(mouse, |d| {
@@ -244,8 +255,23 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
     let width = app.chart_w.get().max(100.0);
 
     // ── event lane ──
-    let events = app.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
+    let events = app
+        .hist
+        .read()
+        .map(|h| {
+            let mut ev = h.events_in(&m.win);
+            if m.pseries.is_some() {
+                // plug / unplug, 20 % / 10 %, each suspend with its drain, from the samples;
+                // the generic resume mark gives way to the "slept …" one
+                let derived = power::events(h.power(), m.win.start(), m.win.end + 1.0);
+                ev.retain(|e| !(e.text == "resume from suspend" && derived.iter().any(|d| d.text.starts_with("slept") && (d.t - e.t).abs() < 60.0)));
+                ev.extend(derived);
+            }
+            ev
+        })
+        .unwrap_or_default();
     let near = (n as f32 / 60.0).max(1.0);
+    // three lanes of labels; what does not fit becomes a tick under them
     let mut lane_end = [-1e9f32; 3];
     let mut placed: Vec<(f32, usize, bool, String, gpui::Hsla, gpui::Hsla, f64)> = Vec::new();
     let mut evs: Vec<_> = events.iter().filter_map(|e| m.win.index(e.t).map(|i| (i, e))).collect();
@@ -274,6 +300,23 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
         placed.push((fx, lane, flip, text, c, tc, e.t));
     }
     let lane = div().relative().h(px(38.)).ml(px(LABEL_W)).children(placed.into_iter().enumerate().map(|(k, (fx, lane, flip, text, c, tc, et))| {
+        if text.is_empty() {
+            // no room for a label: a tick above the lanes, not a marker over other labels
+            return div()
+                .id(("event", k))
+                .absolute()
+                .top(px(-6.))
+                .h(px(3.))
+                .w(px(2.))
+                .left(relative(fx))
+                .bg(c)
+                .cursor_pointer()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.cursor = Some(et);
+                    app.hover = None;
+                    cx.notify();
+                }));
+        }
         let mut b = div()
             .id(("event", k))
             .absolute()
@@ -389,4 +432,149 @@ pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Contex
         .child(ticks)
         .child(slider)
         .into_any_element()
+}
+
+/// The battery's two rows: (label cells, plot cells).
+fn battery_rows(m: &Moment, ps: &PowerSeries, cx: &mut Context<AmApp>) -> (Vec<gpui::Div>, Vec<gpui::Div>) {
+    let t = theme(cx).clone();
+    let (n, idx, frac, live) = (m.win.n, m.idx, m.frac(), m.live);
+    let p = m.power.clone();
+    let lvl_now = if live { p.as_ref().map(|p| p.level).unwrap_or(f32::NAN) } else { Some(at(&ps.level, idx)).filter(|v| v.is_finite()).or(p.as_ref().map(|p| p.level)).unwrap_or(f32::NAN) };
+    let (draw_now, charge_now) = if live {
+        (p.as_ref().and_then(|p| p.draw()).unwrap_or(f32::NAN), p.as_ref().and_then(|p| p.charge_rate()).unwrap_or(f32::NAN))
+    } else {
+        (at(&ps.draw, idx), at(&ps.charge, idx))
+    };
+    let state = if p.is_none() && m.pgap.is_some_and(|g| g.asleep) { Some("asleep") } else { None }.or(p.as_ref().map(|p| match p.status {
+        BatStatus::Discharging => "on battery",
+        BatStatus::Charging => "charging",
+        _ if p.plugged() => "on charger",
+        _ => "",
+    }));
+    let (w_now, w_what) = if draw_now.is_finite() {
+        (format!("{} W", format::watts(draw_now as f64)), "draw")
+    } else if charge_now.is_finite() {
+        (format!("{} W", format::watts(charge_now as f64)), "charge in")
+    } else {
+        ("—".to_string(), "")
+    };
+    let cell = |title: &'static str, now: String, sub: String, right: String, right_c: gpui::Hsla| {
+        div()
+            .h(px(ROW_H + 1.))
+            .border_t_1()
+            .border_color(t.line)
+            .pr(px(12.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_end()
+                    .child(div().font_family(t.font_sans.clone()).font_weight(FontWeight::MEDIUM).text_size(px(12.)).child(title))
+                    .child(mono(now, 12., cx).font_weight(FontWeight::MEDIUM)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(mono(sub, 9.5, cx).text_color(t.fg_muted).flex_none())
+                    .child(mono(right, 9.5, cx).text_color(right_c).overflow_hidden().text_ellipsis()),
+            )
+    };
+    let labels = vec![
+        cell("battery", if lvl_now.is_finite() { format!("{}%", lvl_now.round() as i32) } else { "—".into() }, "level".into(), state.unwrap_or("").into(), t.fg_muted),
+        cell("power", w_now, "draw · charge".into(), w_what.into(), if w_what == "draw" { t.fg_muted } else { t.ok }),
+    ];
+
+    // where a time sits on the chart (buckets are drawn at their end time)
+    let t0 = m.win.t_of(0);
+    let step = m.win.step;
+    let fx = move |tt: f64| (((tt - t0) / step) / (n - 1).max(1) as f64) as f32;
+    let plugged = ps.plugged.clone();
+    let band = move |window: &mut gpui::Window, b: &gpui::Bounds<gpui::Pixels>, c: gpui::Hsla| {
+        let w = f32::from(b.size.width);
+        let cw = w / (n - 1).max(1) as f32;
+        for (i, on) in plugged.iter().enumerate() {
+            if *on {
+                let x = (i as f32 / (n - 1).max(1) as f32 * w - cw / 2.0).max(0.0);
+                window.paint_quad(gpui::fill(gpui::Bounds { origin: gpui::point(b.origin.x + px(x), b.origin.y), size: gpui::size(px(cw.min(w - x)), b.size.height) }, c));
+            }
+        }
+    };
+    // the level while on the charger, drawn over the battery line in the "ok" colour
+    let on_charger: Vec<f32> =
+        (0..n).map(|i| if ps.plugged[i] || ps.plugged.get(i + 1).copied().unwrap_or(false) { ps.level[i] } else { f32::NAN }).collect();
+    let (line, area, ctx, fg, ok) = (t.line, t.area, t.ctx, t.fg, t.ok);
+    let tint = alpha(ok, 0.10);
+    let plot = Plot { top: 4.0, height: 34.0 };
+    let (level, gaps, band1, band2) = (ps.level.clone(), ps.gaps.clone(), band.clone(), band);
+    let level_row = div().h(px(ROW_H + 1.)).border_t_1().border_color(t.line).relative().child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                band1(window, &b, tint);
+                paint::hline(window, &b, 38.0, line, false);
+                paint::hline(window, &b, 21.0, alpha(line, 0.6), true);
+                paint::area(window, &b, &level, 100.0, plot, area);
+                paint::line(window, &b, &level, 100.0, plot, ctx, 1.5);
+                paint::line(window, &b, &on_charger, 100.0, plot, ok, 1.8);
+                for g in &gaps {
+                    // the level drop across a hole stays visible, dashed
+                    let y = |l: f32| plot.top + plot.height - (l / 100.0).clamp(0.0, 1.0) * plot.height;
+                    paint::dashed(window, &b, (fx(g.t0), y(g.l0)), (fx(g.t1), y(g.l1)), ctx);
+                }
+                paint::vline(window, &b, frac, alpha(fg, 0.8));
+            },
+        )
+        .size_full(),
+    );
+    let (draw, charge, gaps) = (ps.draw.clone(), ps.charge.clone(), ps.gaps.clone());
+    let mx = paint::max_of(&draw, 1.0).max(paint::max_of(&charge, 1.0)) * 1.15;
+    let mut sleep_labels: Vec<(f32, String)> = Vec::new();
+    for g in &ps.gaps {
+        let (a, b) = (fx(g.t0).max(0.0), fx(g.t1).min(1.0));
+        if b - a > 0.08 {
+            let text = match (g.asleep, g.sleep_w) {
+                (true, Some(w)) => format!("asleep · {} W", format::watts(w)),
+                (true, None) => "asleep".to_string(),
+                _ => "no data".to_string(),
+            };
+            sleep_labels.push(((a + b) / 2.0, text));
+        }
+    }
+    let power_row = div()
+        .h(px(ROW_H + 1.))
+        .border_t_1()
+        .border_color(t.line)
+        .relative()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |b, _, window, _| {
+                    band2(window, &b, tint);
+                    paint::hline(window, &b, 38.0, line, false);
+                    paint::hline(window, &b, 21.0, alpha(line, 0.6), true);
+                    paint::area(window, &b, &draw, mx, plot, area);
+                    paint::line(window, &b, &draw, mx, plot, ctx, 1.5);
+                    paint::line(window, &b, &charge, mx, plot, ok, 1.5);
+                    for g in &gaps {
+                        // across a suspend: the measured average drain, flat and dashed
+                        if let Some(w) = g.sleep_w {
+                            let y = plot.top + plot.height - ((w as f32) / mx).clamp(0.0, 1.0) * plot.height;
+                            paint::dashed(window, &b, (fx(g.t0), y), (fx(g.t1), y), ctx);
+                        }
+                    }
+                    paint::vline(window, &b, frac, alpha(fg, 0.8));
+                },
+            )
+            .size_full(),
+        )
+        .children(sleep_labels.into_iter().map(|(f, text)| {
+            div().absolute().top(px(6.)).left(relative(f)).child(mono(text, 9.5, cx).text_color(t.fg_muted).ml(px(-30.)))
+        }));
+    (labels, vec![level_row, power_row])
 }
