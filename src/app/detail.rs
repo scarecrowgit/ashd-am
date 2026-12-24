@@ -13,7 +13,7 @@ use super::kit::{self, mono, sans};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format;
-use crate::keymap::{Action, DetailTab};
+use crate::keymap::{Action, DetailTab, Modal};
 use crate::model::{IoPrio, Kind, ProcRow};
 use crate::sys::act;
 use crate::sys::inspect::{self, Facts};
@@ -35,13 +35,21 @@ pub struct Panel {
     calls: UniformListScrollHandle,
 }
 
+/// The process whose trace is in sight: nothing stays traced behind another tab or process.
+fn trace_in_sight(tab: DetailTab, panel: bool, chosen: Option<u32>) -> Option<u32> {
+    chosen.filter(|_| panel && tab == DetailTab::Trace)
+}
+
 /// Before every frame: the reads of the Info tab follow the chosen process, and a trace ends
-/// when another one is chosen.
+/// as soon as it is out of sight.
 pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
-    let Some(pid) = m.sel_row().map(ProcRow::owner_pid) else { return };
-    if m.live && app.strace.as_ref().is_some_and(|s| s.pid != pid) {
+    let chosen = m.sel_row().map(ProcRow::owner_pid);
+    // a narrow window shows the panel or the list, the battery view covers both
+    let panel = (!app.widths.narrow || app.side_open) && app.modal != Some(Modal::Battery);
+    if app.strace.as_ref().is_some_and(|s| trace_in_sight(app.dtab, panel, chosen) != Some(s.pid)) {
         app.detach_strace();
     }
+    let Some(pid) = chosen else { return };
     // the kernel moves a new process into its unit a moment after the start: look again
     if app.panel.facts_at.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(5)) {
         return;
@@ -1084,6 +1092,14 @@ mod tests {
             assert_eq!(short(&format!("{}/a", home.display())), "~/a");
             assert_eq!(short(&home.display().to_string()), home.display().to_string());
         }
+    }
+
+    #[test]
+    fn a_trace_ends_out_of_sight() {
+        assert_eq!(trace_in_sight(DetailTab::Trace, true, Some(7)), Some(7));
+        assert_eq!(trace_in_sight(DetailTab::Info, true, Some(7)), None, "another tab");
+        assert_eq!(trace_in_sight(DetailTab::Trace, false, Some(7)), None, "the panel is closed");
+        assert_eq!(trace_in_sight(DetailTab::Trace, true, None), None, "nobody is chosen");
     }
 
     #[test]

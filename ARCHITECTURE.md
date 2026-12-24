@@ -162,7 +162,8 @@ row is marked, the panel says so, and it is there again when the cursor moves on
 
 `app/detail.rs`; what it keeps between frames is `AmApp::panel` (`detail::Panel`), and
 `detail::sync` runs before every frame: it reads the unit (`/proc/<pid>/cgroup`) for the Info
-tab and ends a trace when another process is chosen. The other tabs show `AmApp::inspect`,
+tab and ends a trace that is out of sight (another tab or process, the panel closed, the battery
+view). The other tabs show `AmApp::inspect`,
 read again every 2 s. What the kernel does not tell (disk traffic and graphics of other
 users' processes, waiting for the disk while `kernel.task_delayacct` is off) is a "—".
 
