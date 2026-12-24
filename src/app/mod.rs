@@ -828,6 +828,8 @@ impl AmApp {
                     self.collapsed.clear();
                 }
             }
+            // no such part on this machine
+            Action::ToggleBox(Box_::Bat) if !self.has_battery() => {}
             Action::ToggleBox(b) => {
                 let bx = &mut self.s.boxes;
                 match b {

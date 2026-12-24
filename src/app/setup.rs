@@ -543,7 +543,8 @@ fn parts(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
                 .min_w_0()
                 .cursor_pointer()
                 .child(ringed(app, Ctl::Layout(i), 2., picture, cx))
-                .child(kit::clipped(*name, t.fg).mt(px(8.)).text_size(px(13.)).line_height(px(18.)))
+                // a narrow window gives the longer names two lines
+                .child(div().mt(px(8.)).when(app.widths.narrow, |d| d.h(px(36.))).text_size(px(13.)).line_height(px(18.)).child(*name))
                 .child(mono(format!("Ctrl+{}", i + 1), 12., cx).line_height(px(16.)).text_color(t.subtle))
                 .on_click(on_press(Ctl::Layout(i), cx))
         })
