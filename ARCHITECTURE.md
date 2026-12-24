@@ -105,6 +105,13 @@ it is the **charge rate** into the battery and there is no measured total. RAPL'
 shown as a part of the draw on battery and alone on the charger. `psys` is read but never
 shown (on the Surface Laptop 4 it reads about half the battery's draw).
 
+The battery view (`battery::view`) is drawn instead of the window's content while the modal is
+`Modal::Battery`; the arrows, PgUp / PgDn, Home and End scroll it. Its numbers come from one
+`power::Report`. A day's bar (`power::segments`) follows the same rules as its totals
+(`power::usage`), so the two agree. The charger may come or go during a suspend: nobody saw
+when, so such a span is time asleep but neither on battery nor on the charger, and what the
+pack gained counts as charged.
+
 ## Look
 
 The design is Lumen; Ash has the same layout, sizes and type in its own colours.

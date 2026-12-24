@@ -135,6 +135,7 @@ pub struct AmApp {
     power_series: Option<(TimeWindow, u64, Arc<PowerSeries>)>,
     /// (sample count, last sample time) → the battery view's report.
     battery_report: Option<((usize, f64), Arc<power::Report>)>,
+    battery_scroll: gpui::ScrollHandle,
     pub inspect: Option<Inspect>,
     inspect_at: Option<(u32, Instant)>,
     inspect_task: Option<Task<()>>,
@@ -248,6 +249,7 @@ impl AmApp {
             pseries: None,
             power_series: None,
             battery_report: None,
+            battery_scroll: gpui::ScrollHandle::new(),
             inspect: None,
             inspect_at: None,
             inspect_task: None,
@@ -626,6 +628,7 @@ impl AmApp {
             }
             Action::Battery => {
                 if self.has_battery() {
+                    self.battery_scroll.set_offset(gpui::Point::default());
                     self.open_modal(Modal::Battery);
                 }
             }
@@ -755,6 +758,12 @@ impl AmApp {
             Action::Close if self.modal == Some(Modal::Setup) && self.setup_menu => self.setup_menu = false,
             Action::Close => self.modal = None,
             Action::ModalMove(d) => match self.modal {
+                // battery: the view scrolls
+                Some(Modal::Battery) => {
+                    let (at, max) = (self.battery_scroll.offset(), self.battery_scroll.max_offset().height);
+                    let y = (at.y - gpui::px(d as f32 * 40.)).clamp(-max, gpui::px(0.));
+                    self.battery_scroll.set_offset(gpui::point(at.x, y));
+                }
                 Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
                 Some(Modal::User) => self.mi = (self.mi as i32 + d).clamp(0, self.user_list(m).len() as i32 - 1).max(0) as usize,
                 Some(Modal::Layout) => self.mi = (self.mi as i32 + d).clamp(0, LAYOUTS.len() as i32 - 1) as usize,
@@ -1025,7 +1034,7 @@ impl Render for AmApp {
         }
         let boxes = self.s.boxes;
         let only_side = self.widths.narrow && self.side_open;
-        div()
+        let root = div()
             .id("ashd-am")
             .key_context("AshdAm")
             .track_focus(&self.focus)
@@ -1038,8 +1047,15 @@ impl Render for AmApp {
             .bg(t.bg)
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
-            .overflow_hidden()
-            .child(top::render(self, &m, cx))
+            .overflow_hidden();
+        // battery: its view takes the whole window
+        if self.modal == Some(Modal::Battery) {
+            if self.has_battery() {
+                return root.child(battery::view(self, &m, cx));
+            }
+            self.modal = None;
+        }
+        root.child(top::render(self, &m, cx))
             .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || boxes.disk || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
             .child(
                 div()

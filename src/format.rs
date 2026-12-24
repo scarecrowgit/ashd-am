@@ -280,12 +280,6 @@ pub fn local_midnight(t: f64) -> f64 {
     }
 }
 
-/// Short weekday + day for a table row: `Thu 23`.
-pub fn weekday_day(t: f64) -> String {
-    let l = local(t);
-    format!("{} {}", DAYS[l.wday as usize % 7], l.day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
