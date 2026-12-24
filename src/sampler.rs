@@ -529,7 +529,7 @@ impl Sampler {
         names.sort();
         for n in names {
             if let Some((b, w)) = load(n)
-                && best.as_ref().is_none_or(|x| b > x.1 + 5.0)
+                && best.as_ref().is_none_or(|x| b > x.1 + 2.0)
             {
                 best = Some((n.clone(), b, w));
             }

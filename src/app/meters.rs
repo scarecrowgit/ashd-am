@@ -93,7 +93,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                 .size_full()
                 .pt(px(top))
                 .pb(px(bottom))
-                .pl(px(if i == 0 { 20. } else { side }))
+                .pl(px(if i == 0 { 20. } else { side + 1. }))
                 .pr(px(if i == last {
                     20.
                 } else if w.narrow {
@@ -101,9 +101,10 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                 } else {
                     side
                 }))
-                .when(i > 0, |d| d.border_l_1().border_color(t.line))
                 .when_some(click, |d, a| d.cursor_pointer().on_click(cx.listener(move |app, _, window, cx| app.apply(a.clone(), window, cx))))
-                .child(kit::light_line(load.share, load.color))
+                // hairlines are elements: a border would be painted over the light
+                .when(i > 0, |d| d.child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(t.line)))
+                .child(kit::light_line(load.share, load.color).when(i > 0, |d| d.left_0()))
                 .child(load.head)
                 .when(!w.narrow, |d| d.children(load.body)),
         )
@@ -111,10 +112,11 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
     div()
         .flex()
         .flex_none()
+        .relative()
         .h(px(if w.narrow { 60. } else { 184. }))
-        .border_t_1()
-        .border_b_1()
-        .border_color(t.line)
+        .py(px(1.))
+        .child(div().absolute().left_0().right_0().top_0().h(px(1.)).bg(t.line))
+        .child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(t.line))
         .children(cells)
         .into_any_element()
 }
@@ -150,9 +152,9 @@ fn head(value: String, unit: &str, name: &'static str, w: Widths, t: &Theme) -> 
         .gap(px(7.))
         .whitespace_nowrap()
         .line_height(px(30.))
-        .child(big.text_size(px(24.)).child(value))
-        .when(!unit.is_empty() && !w.mid, |d| d.child(small(unit.into()).pt(px(4.)).ml(px(-3.))))
-        .child(small(name.into()).pt(px(4.)))
+        .child(big.text_size(px(24.)).pt(px(1.)).child(value))
+        .when(!unit.is_empty() && !w.mid, |d| d.child(small(unit.into()).pt(px(5.)).ml(px(-3.))))
+        .child(small(name.into()).pt(px(5.)))
 }
 
 /// The line under the head: where the numbers come from, and a state on the right.
@@ -317,7 +319,8 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
         if w.wide {
             facts.extend([format!("programs {}", one(f.usr)), format!("kernel {}", one(f.sys)), format!("rest {}", one(f.nice + f.irq))]);
         }
-        if !w.mid && o.freq {
+        // three columns of a laptop have room for either this or the load
+        if !w.mid && o.freq && (grid.cols != 3 || w.wide) {
             facts.extend(f.freq.map(|g| format!("{g:.1} GHz")));
         }
         if o.temp {
@@ -332,7 +335,7 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
         }
     }
     let head = head(if gone { NONE.into() } else { percent(f.cpu) }, "", "Processor", w, t)
-        .when(!w.narrow, |d| d.child(div().flex_1().flex().justify_end().gap(px(12.)).pt(px(4.)).children(facts.into_iter().map(|x| mono(x, 12., cx).flex_none().text_color(t.subtle)))));
+        .when(!w.narrow, |d| d.child(div().flex_1().flex().justify_end().gap(px(12.)).pt(px(5.)).children(facts.into_iter().map(|x| mono(x, 12., cx).flex_none().text_color(t.subtle)))));
 
     let machine = m.snap.as_ref().map(|s| s.machine.clone()).unwrap_or_default();
     let split = |c: usize| -> (f32, f32) {
@@ -352,7 +355,7 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
             CpuStyle::Graph if !gone => {
                 // the root keeps small loads visible
                 let vals = tail(m.series.cores.get(c).map(Vec::as_slice).unwrap_or_default(), m.idx, 26);
-                let vals = vals.into_iter().map(|v| (v.max(0.0) / 100.0).powf(0.62)).collect();
+                let vals = vals.into_iter().map(|v| (v.clamp(0.0, 100.0) / 100.0).powf(0.62)).collect();
                 spark(vals, 1.0, Plot { top: 1., height: 14. }, color, 1.25, t).flex_1().min_w_0().h(px(16.)).into_any_element()
             }
             CpuStyle::Text => div().flex_1().into_any_element(),
@@ -479,7 +482,7 @@ fn net(app: &AmApp, m: &Moment, t: &Theme, cx: &mut Context<AmApp>) -> Load {
         .text_color(color_now)
         .hover(move |s| s.text_color(strong))
         .child(div().min_w_0().overflow_hidden().child(ifc.name.clone()))
-        .child(kit::icon("icons/chevron_down.svg", 12., color_now).group_hover("iface", move |s| s.text_color(strong)))
+        .child(kit::icon("icons/chevron_down.svg", 12., if open { t.strong } else { t.subtle }).group_hover("iface", move |s| s.text_color(strong)))
         .on_click(cx.listener(|app, _, window, cx| app.apply(Action::IfaceMenu, window, cx)));
     let link = if ifc.up { ifc.link.clone() } else { "off".into() };
     let mut body = vec![caption(pick, link, t).into_any_element()];
@@ -509,9 +512,14 @@ fn net(app: &AmApp, m: &Moment, t: &Theme, cx: &mut Context<AmApp>) -> Load {
     }
     if open && !w.narrow {
         let items = ifaces.iter().enumerate().map(|(k, x)| app.menu_item(("iface", k), k, x.name.clone(), iface_note(x), k == i, cx).into_any_element()).collect();
-        body.push(kit::menu(300., |c| c.left(px(8.)).top(px(62.)), items, cx).into_any_element());
+        body.push(kit::menu(300., |c| c.left(px(9.)).top(px(62.)), items, cx).into_any_element());
     }
-    let (n, unit) = if gone { (NONE.into(), "") } else { net_rate(point.down) };
+    let (n, unit) = match (gone, w.mid) {
+        (true, _) => (NONE.into(), ""),
+        // without its unit the number is always in MB/s
+        (_, true) => (one(point.down), ""),
+        _ => net_rate(point.down),
+    };
     Load { share: if gone { 0.0 } else { share }, color, head: head(n, unit, "Network", w, t), body, click: None }
 }
 
@@ -613,14 +621,15 @@ fn disks(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
     let wait = disk.and_then(|d| d.wait).map(|ms| row("Answers in", format!("{} ms", one(ms)), None));
     rows.extend(heat.into_iter().chain(wait).take(room));
     for (name, v) in [("Read", f.dr), ("Write", f.dw)] {
-        rows.push(if gone { row(name, NONE, 0.0) } else { row(name, format!("{} MB/s", one(v)), v / 200.0) });
+        rows.push(if gone { row(name, NONE, 0.0) } else { row(name, if v < 9.95 { format!("{v:.1} MB/s") } else { format!("{v:.0} MB/s") }, v / 200.0) });
     }
     let sum = f.dr + f.dw;
     let share = sum / (paint::max_of(&m.series.disk, sum.max(1.0)) * 1.08);
     let (name, busy) = match disk {
         Some(d) => (d.name.clone(), format!("busy {}", percent(d.busy))),
-        // the name is still true
-        None => (m.snap.as_ref().and_then(|s| s.frame.disk.as_ref()).map(|d| d.name.clone()).unwrap_or_default(), if gone { NONE.into() } else { String::new() }),
+        None if gone => (m.snap.as_ref().and_then(|s| s.frame.disk.as_ref()).map(|d| d.name.clone()).unwrap_or_default(), NONE.into()),
+        // a moment recorded before this was
+        None => (String::new(), String::new()),
     };
     let mut body = vec![caption(source(name, t), busy, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| keep(r).draw(fmt, t, cx)));

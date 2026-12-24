@@ -19,6 +19,8 @@ Test seams (read once at start; for development on a machine without a battery):
 | `ASHD_AM_POWER_SUPPLY_ROOT` | `/sys/class/power_supply` | a directory of fake supplies with the same files (`type`, `status`, `capacity`, `energy_*` or `charge_*`, `power_now` or `current_now`, `voltage_now`, `cycle_count`, `online`) |
 | `ASHD_AM_RAPL` | `/run/ashd-power/rapl.json` | `{"t_ms":…,"package_w":…,"cores_w":…,"gpu_w":…,"psys_w":…\|null}`; stale after 15 s |
 | `ASHD_AM_DRM_ROOT` | `/sys/class/drm` | connectors `cardN-eDP-1/dpms` (`On` / `Off`) |
+| `ASHD_AM_CPU_ROOT` | `/sys/devices/system/cpu` | `cpuN/cache/index3/shared_cpu_list`: a processor of several dies |
+| `ASHD_AM_HWMON_ROOT` | `/sys/class/hwmon` | `hwmonN/{name,tempI_label,tempI_input}`: the processor's temperatures (`Tctl`, `Tccd1` …) |
 
 ## Threads and data flow
 
@@ -66,6 +68,20 @@ GPUI: `app/mod.rs` (`AmApp`: state, `Moment` = what is on screen, action handlin
 `B` view), `app/paint.rs` (canvas
 lines/areas), `app/kit.rs` (small styled pieces).
 
+## Loads
+
+`meters.rs` draws the parts 1 to 5 and 7 as columns of six rows; what the machine cannot tell
+is left out, a moment nobody measured (`meters::gone`) shows "—".
+
+- Dies (`Machine::dies`) are the CPUs that share an L3 cache. A die has its temperature
+  (`SysFrame::dtemp`) only when k10temp has as many `Tccd` sensors as there are dies.
+- `SysFrame::disk` is the busiest whole disk: the one under `/`, unless another is more than
+  2 points busier. Its temperature is read every 10 s at most. How full each mount is, and its
+  own rates, are live only, so in the past the column keeps the totals.
+- amdgpu's video engine comes from `gpu_metrics`. An integrated Intel GPU has no load in sysfs:
+  its 3D, video and copy times are added up from the DRM fdinfo of the user's own processes.
+- Watts of the processor need the RAPL file.
+
 ## Battery
 
 Everything battery-related appears only when `PowerSources` finds a system battery (`type`
@@ -104,6 +120,7 @@ In a window up to 860 px the panel of the chosen process takes the list's place
 
 - per-process network rates are not tracked (the NET column shows —)
 - per-core temperatures are not shown (k10temp only exposes Tctl / Tccd)
+- the load of an integrated Intel GPU misses what other users' processes do on it; `xe` is not read
 - open files, environment, locks, affinity and i/o priority are live data even when the
   cursor is in the past; per-process history does not include threads
 - per-process GPU % comes from DRM fdinfo, so only your own processes have it

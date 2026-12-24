@@ -307,7 +307,8 @@ fn link_of(name: &str) -> String {
     if Path::new(&format!("{base}/wireless")).exists() || Path::new(&format!("{base}/phy80211")).exists() {
         return wireless_rate(name).map(link_speed).unwrap_or_else(|| "wireless".into());
     }
-    if let Some(sp) = read_num(format!("{base}/speed")).filter(|s| *s > 0.0) {
+    // bridges and the like name a speed nothing limits them to
+    if let Some(sp) = read_num(format!("{base}/speed")).filter(|s| *s > 0.0 && Path::new(&format!("{base}/device")).exists()) {
         return link_speed(sp);
     }
     let kind = read(format!("{base}/uevent")).and_then(|s| s.lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string))).unwrap_or_default();

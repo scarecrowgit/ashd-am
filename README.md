@@ -4,12 +4,13 @@ An activity monitor for Wayland, written in Rust with [GPUI](https://gpui.rs): e
 htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its theme
 (Lumen, Ash).
 
-- meters: cpu per core (bar / text / graph, usr·sys·nice·irq split, frequency, Tctl, load,
-  uptime, tasks), memory (used / shared / buffers / cache / available, swap, filesystems with
-  r/w), network per interface (`n`, peaks, totals), amdgpu (util, VRAM, power, sclk, fan,
-  from sysfs), and on a laptop the battery (level, draw from the battery or charge rate, time
-  left or to full at the 5-minute average, the CPU package's share from RAPL when the
-  `ashd-power` helper writes it; it takes the gpu box's place when there is no amdgpu)
+- loads: the processor core by core and by die (curves / lines / numbers, frequency,
+  temperatures, load), memory (used / shared / buffers / cache / free, swap), network per
+  interface (menu or `n`: in, out, totals), graphics from sysfs (video, VRAM, power, clock,
+  heat, fan; on an Intel laptop 3D, video and copy of your own programs), disks (how full,
+  read and write, how busy, heat), and on a laptop the battery (time left or to full, draw or
+  charge rate, average, the processor's share from RAPL when the `ashd-power` helper writes
+  it, cycles, health). `1` to `7` show and hide the parts, `Ctrl+1` to `Ctrl+4` pick a layout
 - history charts for cpu, memory, gpu, network and disk with the selected process overlaid
   and an event lane (jobs you started, memory pressure, OOM kills, resume from suspend); on a
   laptop also battery level and power (draw / charge rate, time on the charger tinted, suspends
