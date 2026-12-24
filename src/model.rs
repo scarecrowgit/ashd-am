@@ -9,9 +9,10 @@ use crate::sys::procfs::CpuSplit;
 /// History identity of one process instance (a pid is reused; a key never is).
 pub type Key = u32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
     /// A userland process.
+    #[default]
     Proc,
     /// A userland thread (live only, never in history).
     Thread,
@@ -53,7 +54,7 @@ impl IoPrio {
 }
 
 /// One process (or thread) at one moment — a table row, live or from history.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ProcRow {
     pub key: Key,
     pub pid: u32,

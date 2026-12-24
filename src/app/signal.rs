@@ -222,7 +222,7 @@ impl AmApp {
         self.sig_buf.clear();
         self.stop = Stop::open(&self.targets(m), &m.rows, self.snap.as_deref());
         if self.stop.targets.is_empty() {
-            self.toast("No process is chosen".into());
+            self.toast(Self::nobody(m));
         } else {
             self.open_modal(crate::keymap::Modal::Kill);
         }

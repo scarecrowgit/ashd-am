@@ -53,6 +53,8 @@ pub struct Moment {
     pub sel: Option<usize>,
     /// The chosen process (index into `rows`) while the list is empty: the panel keeps it.
     pub unlisted: Option<usize>,
+    /// The chosen process has ended and left the list: its last row, as the panel shows it.
+    pub ended: Option<ProcRow>,
     pub series: Arc<SysSeries>,
     /// Keys started / exiting near the cursor.
     pub new_keys: HashSet<Key>,
@@ -71,15 +73,79 @@ pub struct Moment {
 
 impl Moment {
     pub fn sel_row(&self) -> Option<&ProcRow> {
-        self.sel.and_then(|i| self.vis.get(i)).map(|v| v.ix).or(self.unlisted).map(|i| &self.rows[i])
+        self.sel.and_then(|i| self.vis.get(i)).map(|v| v.ix).or(self.unlisted).map(|i| &self.rows[i]).or(self.ended.as_ref())
+    }
+    /// The chosen process, if there is still something to act on.
+    pub fn alive_row(&self) -> Option<&ProcRow> {
+        self.sel_row().filter(|r| r.state != 'X')
     }
     pub fn frac(&self) -> f32 {
         if self.win.n > 1 { self.idx as f32 / (self.win.n - 1) as f32 } else { 1.0 }
     }
 }
 
+/// The chosen process as it was last seen: it stays chosen after its end.
+pub struct Chosen {
+    pub row: ProcRow,
+    /// Its line in the list.
+    at: usize,
+    /// When the live view first missed it.
+    pub ended: Option<f64>,
+}
+
+/// What the choice comes to at the moment on screen.
+#[derive(Debug, PartialEq)]
+enum Found {
+    /// A line of the list.
+    Line(usize),
+    /// It runs, but the list is empty: an index into the rows.
+    Unlisted(usize),
+    /// It has ended and is no longer in the list: it stays chosen until the user moves on.
+    Ended,
+    /// It did not run at this moment of the past; it is there again when the cursor moves on.
+    Away,
+    /// A thread that is gone, or threads are hidden: its process.
+    Process(u32),
+    /// Nobody is chosen, or a filter hides the one who is: the first line.
+    First,
+}
+
+fn find_chosen(rows: &[ProcRow], vis: &[VisRow], live: bool, pid: Option<u32>, known: Option<&ProcRow>) -> Found {
+    let Some(pid) = pid else { return Found::First };
+    // another process may have got the same number since
+    let same = |r: &ProcRow| r.pid == pid && known.is_none_or(|k| k.key == r.key);
+    if let Some(i) = vis.iter().position(|v| same(&rows[v.ix])) {
+        return Found::Line(i);
+    }
+    if let Some(i) = rows.iter().position(same) {
+        return if vis.is_empty() { Found::Unlisted(i) } else { Found::First };
+    }
+    match known {
+        _ if !live || rows.is_empty() => Found::Away,
+        Some(k) if k.kind == Kind::Thread && rows.iter().any(|r| r.pid == k.ppid) => Found::Process(k.ppid),
+        Some(_) => Found::Ended,
+        None => Found::First,
+    }
+}
+
+/// The line `d` steps from the chosen one. `gone`: it has ended, and where it was; the line
+/// after it has moved up into its place.
+fn line_from(sel: Option<usize>, gone: Option<usize>, d: isize) -> isize {
+    match (sel, gone) {
+        (Some(s), _) => s as isize + d,
+        (None, Some(at)) if d > 0 => at as isize + d - 1,
+        (None, Some(at)) => at as isize + d,
+        (None, None) => d - 1,
+    }
+}
+
 /// (window, history version, keys, series)
 type PSeriesCache = (TimeWindow, u64, Vec<Key>, Arc<HashMap<Key, ProcSeries>>);
+
+/// A process that has ended, as its last row: it no longer does anything.
+fn ended_row(r: &ProcRow) -> ProcRow {
+    ProcRow { state: 'X', cpu: 0.0, gpu: 0.0, io_rate: 0.0, rd_rate: 0.0, wr_rate: 0.0, ..r.clone() }
+}
 
 type Probe = Rc<Cell<Option<Bounds<Pixels>>>>;
 
@@ -94,6 +160,7 @@ pub struct AmApp {
     pub hover: Option<f64>,
     pub paused: bool,
     pub sel: Option<u32>,
+    pub chosen: Option<Chosen>,
     pub tags: HashSet<u32>,
     pub collapsed: HashSet<u32>,
     pub follow: Option<u32>,
@@ -223,6 +290,7 @@ impl AmApp {
             hover: None,
             paused: false,
             sel: None,
+            chosen: None,
             tags: HashSet::new(),
             collapsed: HashSet::new(),
             follow: None,
@@ -284,11 +352,7 @@ impl AmApp {
             let alive: HashSet<(u32, Key)> = snap.procs.iter().map(|r| (r.pid, r.key)).collect();
             for r in prev.procs.iter() {
                 if r.kind != Kind::Thread && !alive.contains(&(r.pid, r.key)) {
-                    let mut d = r.clone();
-                    d.cpu = 0.0;
-                    (d.gpu, d.io_rate, d.rd_rate, d.wr_rate) = (0.0, 0.0, 0.0, 0.0);
-                    d.state = 'X';
-                    self.dying.push((Instant::now(), d));
+                    self.dying.push((Instant::now(), ended_row(r)));
                 }
             }
         }
@@ -470,15 +534,40 @@ impl AmApp {
         if let Some(f) = self.follow {
             self.sel = Some(f);
         }
-        let mut sel = self.sel.and_then(|p| vis.iter().position(|v| rows[v.ix].pid == p));
-        // a process that did not run at a moment of the past stays chosen: it is there again
-        // when the cursor moves on
-        let elsewhere = !live && self.sel.is_some_and(|p| !rows.iter().any(|r| r.pid == p));
-        if sel.is_none() && !vis.is_empty() && !elsewhere {
-            sel = Some(0);
-            self.sel = Some(rows[vis[0].ix].pid);
+        if self.chosen.as_ref().is_some_and(|c| Some(c.row.pid) != self.sel) {
+            self.chosen = None;
         }
-        let unlisted = if vis.is_empty() { self.sel.and_then(|p| rows.iter().position(|r| r.pid == p)) } else { None };
+        let find = |app: &Self| find_chosen(&rows, &vis, live, app.sel, app.chosen.as_ref().map(|c| &c.row));
+        let mut found = find(self);
+        if let Found::Process(pid) = found {
+            self.choose(pid);
+            found = find(self);
+        }
+        if found == Found::First && !vis.is_empty() {
+            self.choose(rows[vis[0].ix].pid);
+            found = Found::Line(0);
+        }
+        let (mut sel, mut unlisted, mut ended) = (None, None, None);
+        match found {
+            Found::Line(i) => sel = Some(i),
+            Found::Unlisted(i) => unlisted = Some(i),
+            Found::Ended => {
+                if let Some(c) = &mut self.chosen {
+                    c.ended.get_or_insert(now);
+                    ended = Some(ended_row(&c.row));
+                }
+            }
+            Found::Away | Found::Process(_) | Found::First => {}
+        }
+        if let Some(r) = sel.map(|i| vis[i].ix).or(unlisted).map(|i| &rows[i]) {
+            let was = self.chosen.take();
+            let ended = match was.as_ref().and_then(|c| c.ended) {
+                _ if r.state == 'X' => Some(was.as_ref().and_then(|c| c.ended).unwrap_or(now)),
+                at if !live => at,
+                _ => None,
+            };
+            self.chosen = Some(Chosen { row: r.clone(), at: sel.or(was.map(|c| c.at)).unwrap_or(0), ended });
+        }
         // keep the selection on screen after keyboard moves
         let page = self.body_rows.get().max(1);
         if let Some(si) = sel
@@ -512,7 +601,7 @@ impl AmApp {
             });
         }
 
-        let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, unlisted, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
+        let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, unlisted, ended, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
         m.gone = self.find_gone(&m);
         m
     }
@@ -562,24 +651,35 @@ impl AmApp {
         cx.notify();
     }
 
+    /// Take `pid` as the chosen process, whoever had the number before.
+    fn choose(&mut self, pid: u32) {
+        self.sel = Some(pid);
+        self.chosen = None;
+    }
+
+    /// Why an action has nobody to act on.
+    fn nobody(m: &Moment) -> String {
+        if m.sel_row().is_some() { "It has already ended" } else { "No process is chosen" }.into()
+    }
+
     fn move_sel(&mut self, m: &Moment, to: isize) {
         if m.vis.is_empty() {
             return;
         }
         let j = to.clamp(0, m.vis.len() as isize - 1) as usize;
-        self.sel = Some(m.rows[m.vis[j].ix].pid);
+        self.choose(m.rows[m.vis[j].ix].pid);
         self.follow = None;
         self.reveal = true;
     }
 
-    /// The tagged pids, or the selected process (threads act on their process).
+    /// The tagged pids, or the selected process if it still runs (threads act on their process).
     pub fn targets(&self, m: &Moment) -> Vec<u32> {
         if !self.tags.is_empty() {
             let mut v: Vec<u32> = self.tags.iter().copied().collect();
             v.sort_unstable();
             return v;
         }
-        m.sel_row().map(|r| vec![r.owner_pid()]).unwrap_or_default()
+        m.alive_row().map(|r| vec![r.owner_pid()]).unwrap_or_default()
     }
 
     fn set_cursor_idx(&mut self, m: &Moment, idx: isize) {
@@ -599,13 +699,13 @@ impl AmApp {
     }
 
     fn apply_with(&mut self, a: Action, m: &Moment, window: &mut Window, cx: &mut Context<Self>) {
-        // before the first row while the chosen process is not in the list
-        let si = m.sel.map_or(-1, |s| s as isize);
+        let gone = self.chosen.as_ref().filter(|_| m.ended.is_some()).map(|c| c.at);
+        let line = |d: isize| line_from(m.sel, gone, d);
         let cols: Vec<ColId> = self.s.cols().to_vec();
         match a {
-            Action::MoveSel(d) => self.move_sel(m, si + d as isize),
-            Action::PageDown => self.move_sel(m, si + self.body_rows.get().max(2) as isize - 1),
-            Action::PageUp => self.move_sel(m, si - self.body_rows.get().max(2) as isize + 1),
+            Action::MoveSel(d) => self.move_sel(m, line(d as isize)),
+            Action::PageDown => self.move_sel(m, line(self.body_rows.get().max(2) as isize - 1)),
+            Action::PageUp => self.move_sel(m, line(1 - self.body_rows.get().max(2) as isize)),
             Action::SelFirst => self.move_sel(m, 0),
             Action::SelLast => self.move_sel(m, m.vis.len() as isize - 1),
             Action::Cursor(d) => self.set_cursor_idx(m, m.idx as isize + d as isize),
@@ -635,7 +735,7 @@ impl AmApp {
                 if self.filter.is_empty() {
                     self.iface = self.iface.wrapping_add(1);
                 } else if !m.vis.is_empty() {
-                    self.move_sel(m, (si + 1) % m.vis.len() as isize);
+                    self.move_sel(m, line(1) % m.vis.len() as isize);
                 }
             }
             Action::SortMenu => {
@@ -742,16 +842,16 @@ impl AmApp {
             Action::Tab(tab) => self.set_tab(tab, m, cx),
             Action::Nice(d) => self.renice(m, d, cx),
             Action::TagMove => {
-                if let Some(r) = m.sel_row() {
+                if let Some(r) = m.alive_row() {
                     let pid = r.owner_pid();
                     if !self.tags.remove(&pid) {
                         self.tags.insert(pid);
                     }
-                    self.move_sel(m, si + 1);
+                    self.move_sel(m, line(1));
                 }
             }
             Action::TagChildren => {
-                if let Some(r) = m.sel_row() {
+                if let Some(r) = m.alive_row() {
                     for p in table::with_descendants(&m.rows, r.owner_pid()) {
                         self.tags.insert(p);
                     }
@@ -759,9 +859,13 @@ impl AmApp {
             }
             Action::UntagAll => self.tags.clear(),
             Action::Follow => {
-                self.follow = if self.follow.is_some() { None } else { m.sel_row().map(|r| r.pid) };
+                self.follow = if self.follow.is_some() { None } else { m.alive_row().map(|r| r.pid) };
             }
             Action::PromptChar(c) => {
+                // on to what the search finds
+                if m.ended.is_some() {
+                    (self.sel, self.chosen) = (None, None);
+                }
                 self.filter.push(c);
                 self.scroll_top = 0;
             }
@@ -967,7 +1071,7 @@ impl AmApp {
     pub fn renice(&mut self, m: &Moment, d: i32, cx: &mut Context<Self>) {
         let ts = self.targets(m);
         let Some(first) = ts.first().copied() else {
-            self.toast("No process is chosen".into());
+            self.toast(Self::nobody(m));
             return;
         };
         // from the kernel: the rows are up to an interval old, and two quick presses are two steps
@@ -996,7 +1100,7 @@ impl AmApp {
     pub fn set_tab(&mut self, tab: DetailTab, m: &Moment, cx: &mut Context<Self>) {
         self.dtab = tab;
         self.side_open = true;
-        if let Some(r) = m.sel_row() {
+        if let Some(r) = m.alive_row() {
             let pid = r.owner_pid();
             if tab != DetailTab::Info {
                 self.load_inspect(pid, cx);
@@ -1038,7 +1142,7 @@ impl AmApp {
     }
 
     pub fn select_pid(&mut self, pid: u32, cx: &mut Context<Self>) {
-        self.sel = Some(pid);
+        self.choose(pid);
         self.side_open = true;
         self.follow = None;
         if self.dtab != DetailTab::Info && self.inspect.as_ref().is_none_or(|i| i.pid != pid) {
@@ -1057,7 +1161,7 @@ impl Render for AmApp {
         self.side_open &= self.widths.narrow;
         let m = self.moment();
         // detail data follows the selection
-        if let Some(r) = m.sel_row() {
+        if let Some(r) = m.alive_row() {
             let pid = r.owner_pid();
             if self.dtab != DetailTab::Info && self.inspect_at.is_none_or(|(p, _)| p != pid) {
                 self.load_inspect(pid, cx);
@@ -1112,5 +1216,48 @@ impl Render for AmApp {
             .child(overlays::bottom_bar(self, &m, cx))
             .when(self.modal.is_some_and(Modal::is_menu), |d| d.child(overlays::click_away(cx)))
             .children(overlays::modal(self, &m, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::Opts;
+
+    fn row(key: Key, pid: u32, name: &str) -> ProcRow {
+        ProcRow { key, pid, ppid: 1, kind: Kind::Proc, name: name.into(), state: 'S', ..Default::default() }
+    }
+
+    fn list(rows: &[ProcRow], filter: &str) -> Vec<VisRow> {
+        table::build(rows, &Opts { tree: false, ..Default::default() }, &Filter::parse(filter), &HashSet::new())
+    }
+
+    #[test]
+    fn a_process_that_ended_stays_chosen() {
+        let (init, sleep) = (row(1, 1, "init"), row(2, 26, "sleep"));
+        let both = [init.clone(), sleep.clone()];
+        let left = [init.clone()];
+        let find = |rows: &[ProcRow], filter: &str, live| find_chosen(rows, &list(rows, filter), live, Some(26), Some(&sleep));
+        assert_eq!(find(&both, "", true), Found::Line(1));
+        assert_eq!(find(&left, "", true), Found::Ended, "not the first line");
+        assert_eq!(find(&left, "sleep", true), Found::Ended, "with a search that finds nobody too");
+        assert_eq!(find(&left, "", false), Found::Away, "in the past it is only not there");
+        assert_eq!(find(&[init.clone(), row(3, 26, "other")], "", true), Found::Ended, "its number in other hands");
+        // it runs, a search hides it
+        assert_eq!(find(&both, "init", true), Found::First);
+        assert_eq!(find(&both, "nobody", true), Found::Unlisted(1));
+        assert_eq!(find_chosen(&both, &list(&both, ""), true, None, None), Found::First);
+        // threads that are no longer listed
+        let thread = ProcRow { key: 0, pid: 27, ppid: 26, kind: Kind::Thread, ..sleep.clone() };
+        assert_eq!(find_chosen(&both, &list(&both, ""), true, Some(27), Some(&thread)), Found::Process(26));
+        assert_eq!(find_chosen(&left, &list(&left, ""), true, Some(27), Some(&thread)), Found::Ended);
+    }
+
+    #[test]
+    fn steps_from_where_it_was() {
+        assert_eq!((line_from(Some(4), None, 1), line_from(Some(4), None, -1)), (5, 3));
+        // the fifth line has ended, the sixth is the fifth now
+        assert_eq!((line_from(None, Some(4), 1), line_from(None, Some(4), -1)), (4, 3));
+        assert_eq!(line_from(None, None, 1), 0);
     }
 }

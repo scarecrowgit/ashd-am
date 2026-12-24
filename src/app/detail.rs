@@ -49,7 +49,7 @@ pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
     if app.strace.as_ref().is_some_and(|s| trace_in_sight(app.dtab, panel, chosen) != Some(s.pid)) {
         app.detach_strace();
     }
-    let Some(pid) = chosen else { return };
+    let Some(pid) = m.alive_row().map(ProcRow::owner_pid) else { return };
     // the kernel moves a new process into its unit a moment after the start: look again
     if app.panel.facts_at.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(5)) {
         return;
@@ -69,7 +69,7 @@ pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
 /// Choose a process from the panel: open the branches it sits in, and drop a search or a user
 /// filter that hides it.
 fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
-    let before = app.sel;
+    let before = (app.sel, app.chosen.take());
     let m = app.moment();
     let mut at = pid;
     for _ in 0..64 {
@@ -78,7 +78,7 @@ fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
         app.collapsed.remove(&at);
     }
     let shows = |app: &mut AmApp| {
-        app.sel = Some(pid);
+        app.choose(pid);
         app.moment().sel_row().is_some_and(|r| r.pid == pid)
     };
     app.follow = None;
@@ -86,7 +86,7 @@ fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
         app.filter.clear();
         app.user = None;
         if !shows(app) {
-            app.sel = before;
+            (app.sel, app.chosen) = before;
             app.toast("The list does not show it now".into());
             cx.notify();
             return;
@@ -193,11 +193,12 @@ fn argument_text(r: &ProcRow) -> String {
 /// The name of a process that is not among the rows of the moment.
 fn name_of(app: &AmApp, m: &Moment, pid: u32) -> String {
     let live = m.snap.as_ref().and_then(|s| s.procs.iter().find(|r| r.pid == pid)).map(|r| r.name.to_string());
+    let chosen = app.chosen.as_ref().filter(|c| c.row.pid == pid).map(|c| c.row.name.to_string());
     let past = || {
         let h = app.hist.read().ok()?;
         h.metas.values().filter(|x| x.pid == pid).max_by(|a, b| a.last_t.total_cmp(&b.last_t)).map(|x| x.name.to_string())
     };
-    live.or_else(past).unwrap_or_else(|| format!("Process {pid}"))
+    chosen.or(live).or_else(past).unwrap_or_else(|| format!("Process {pid}"))
 }
 
 /// When the process (of this row) ended, if it did.
@@ -206,7 +207,8 @@ fn ended(app: &AmApp, m: &Moment, r: &ProcRow) -> Option<f64> {
     let h = app.hist.read().ok()?;
     match h.metas.get(&key) {
         Some(x) if !x.alive => Some(x.last_t),
-        _ => (r.state == 'X').then_some(m.now),
+        // too short for the history, or it does not know yet
+        _ => (r.state == 'X').then(|| app.chosen.as_ref().and_then(|c| c.ended).unwrap_or(m.now)),
     }
 }
 
@@ -235,7 +237,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
     });
     let Some(r) = m.sel_row().cloned() else {
         // the chosen one may have run at another moment
-        let text = match app.sel.filter(|_| !m.rows.is_empty()) {
+        let text = match app.sel.filter(|_| !m.live && !m.rows.is_empty()) {
             Some(pid) => format!("{} did not run at this moment.", name_of(app, m, pid)),
             None if m.gone.is_none() && !m.have_rows => "What ran at this moment was not recorded.".into(),
             None => "Nothing ran at this moment.".into(),
@@ -243,7 +245,8 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         return frame.px(px(20.)).py(px(18.)).children(back).child(sentence(text, t.subtle)).into_any_element();
     };
     let owner = r.owner_pid();
-    let over = ended(app, m, &r).map(|at| format!("It ended at {}", when(at, m.now)));
+    let end = ended(app, m, &r);
+    let over = end.map(|at| format!("It ended at {}", when(at, m.now)));
 
     let mid = app.widths.mid;
     // the rule is a child: GPUI paints an element's own border over its children
@@ -270,7 +273,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
     // the lists scroll by themselves under their first line, the rest scrolls as a whole
     let body: AnyElement = match (app.dtab, &over) {
         (DetailTab::Info, _) => {
-            let i = info(app, m, &r, over.is_some(), cx);
+            let i = info(app, m, &r, end, cx);
             scroll(app, i)
         }
         (_, Some(o)) => fixed(app, note(format!("Known only while a process runs. {o}."), cx)),
@@ -503,7 +506,7 @@ fn facts_grid(app: &AmApp, facts: Vec<Div>) -> Div {
     grid
 }
 
-fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, over: bool, cx: &mut Context<AmApp>) -> AnyElement {
+fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, end: Option<f64>, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let key = if r.kind == Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid).map(|x| x.key).unwrap_or(0) } else { r.key };
     let ps = app.proc_series(&m.win, &[key]).get(&key).cloned().unwrap_or_default();
@@ -533,7 +536,7 @@ fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, over: bool, cx: &mut Context<A
     let four = div().flex().flex_col().gap(px(12.)).child(div().flex().gap(gap).child(a).child(b)).child(div().flex().gap(gap).child(c).child(d));
 
     let mem_total_kb = (m.frame.mtot as f64 * 1_048_576.0).max(1.0);
-    let known = app.panel.facts.as_ref().filter(|f| f.pid == r.owner_pid() && !over);
+    let known = app.panel.facts.as_ref().filter(|f| f.pid == r.owner_pid() && end.is_none());
     let plain = |name, v: String| fact(name, num_cut(v, t.fg, cx), &t);
     let all = |b: u64| if knows_io { format::bytes(b as f64) } else { "—".into() };
     let parent = match m.rows.iter().find(|x| x.pid == r.ppid) {
@@ -568,7 +571,7 @@ fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, over: bool, cx: &mut Context<A
             plain("Written", all(r.wr_bytes)),
             plain("Started", when(r.start_t, m.t)),
             plain("Waits", waits(r, app.panel.facts.as_ref().is_some_and(|f| f.counts_waits))),
-            plain("Age", format::span((m.t - r.start_t).max(0.0))),
+            plain("Age", format::span((end.map_or(m.t, |e| e.min(m.t)) - r.start_t).max(0.0))),
             plain("Disk class", r.ioprio.map(|p| p.words()).unwrap_or_else(|| "—".into())),
             plain("Time", format::cputime(r.time_s)),
             plain("Network", "no data".into()),

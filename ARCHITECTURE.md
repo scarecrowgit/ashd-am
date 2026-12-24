@@ -156,7 +156,9 @@ Text of processes and files may hold line breaks, and GPUI panics on them when i
 single line: such text goes through `format::one_line`, as `kit::{mono, sans, clipped, fitted}` do.
 
 The chosen process stays chosen (`AmApp::sel`) at a moment of the past when it did not run: no
-row is marked, the panel says so, and it is there again when the cursor moves on.
+row is marked, the panel says so, and it is there again when the cursor moves on. One that ends
+in the live view stays chosen too (`Chosen`, `find_chosen`): the panel keeps its last row and says
+when it ended, until the user moves.
 
 ## The panel of one process
 
