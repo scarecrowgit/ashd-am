@@ -21,7 +21,7 @@ const PAGES: [&str; 4] = ["What it shows", "Parts and layouts", "Tables and colu
 pub enum Pick {
     Every,
     Cores,
-    CoreMap,
+    EveryCore,
     NetScale,
     Rows,
 }
@@ -63,7 +63,7 @@ fn halves(n: usize, one: bool) -> usize {
     if one { n } else { n.div_ceil(2) }.max(1)
 }
 
-const STYLES: [Pick; 3] = [Pick::Cores, Pick::CoreMap, Pick::NetScale];
+const STYLES: [Pick; 3] = [Pick::Cores, Pick::EveryCore, Pick::NetScale];
 
 fn places(app: &AmApp, cx: &gpui::App) -> Vec<Place> {
     let one = app.widths.narrow;
@@ -159,7 +159,7 @@ fn pick_words(p: Pick) -> Vec<String> {
     match p {
         Pick::Every => INTERVALS.iter().map(|ms| crate::format::interval(*ms)).collect(),
         Pick::Cores => words(&["Curves", "Lines", "Numbers"]),
-        Pick::CoreMap => words(&["Together", "Every core"]),
+        Pick::EveryCore => words(&["Together", "Every core"]),
         Pick::NetScale => words(&["By itself", "1 Gb/s"]),
         Pick::Rows => words(&["Tight", "Normal", "Loose"]),
     }
@@ -178,7 +178,7 @@ impl AmApp {
         match p {
             Pick::Every => INTERVALS.iter().position(|v| *v == self.s.interval_ms),
             Pick::Cores => CORES.iter().position(|s| *s == self.s.cpu_style),
-            Pick::CoreMap => Some(self.s.core_map as usize),
+            Pick::EveryCore => Some(self.s.every_core as usize),
             Pick::NetScale => Some(self.s.display.net_fixed as usize),
             Pick::Rows => DENSITIES.iter().position(|d| *d == self.s.density),
         }
@@ -192,7 +192,7 @@ impl AmApp {
                 self.set_interval(0, cx);
             }
             Pick::Cores => self.s.cpu_style = CORES[i],
-            Pick::CoreMap => self.s.core_map = i == 1,
+            Pick::EveryCore => self.s.every_core = i == 1,
             Pick::NetScale => self.s.display.net_fixed = i == 1,
             Pick::Rows => self.s.density = DENSITIES[i],
         }
@@ -561,7 +561,7 @@ fn parts(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
     for p in STYLES {
         let name = match p {
             Pick::Cores => "Cores",
-            Pick::CoreMap => "Processor in the history",
+            Pick::EveryCore => "Processor in the history",
             _ => "Network scale",
         };
         styles = styles.child(text13(name).line_height(px(19.)).mb(px(6.)).text_color(t.fg_muted)).child(picker(app, p, 26., cx).mb(px(14.)));
@@ -720,7 +720,7 @@ fn look(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
         .items_center()
         .gap(px(12.))
         .mb(px(14.))
-        .child(text13("Theme").w(px(150.)).flex_none())
+        .child(text13("Theme").w(px(if app.widths.tiny { 80. } else { 150. })).flex_none())
         .child(div().flex_1().text_size(px(14.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(t.name.title()))
         .child(text13(note_text).text_color(t.subtle))
         .child(ringed(app, Ctl::Theme, 8., change, cx).children(away).children(menu));

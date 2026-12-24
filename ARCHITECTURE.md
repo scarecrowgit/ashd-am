@@ -61,8 +61,14 @@ found by `type`, the internal panel by connector name, the RAPL file), `sys/insp
 `sys/act.rs` (kill, renice, affinity, ioprio, pkexec, strace), `sampler.rs` (the thread,
 rates, event detectors).
 
+Dialogs: `app/signal.rs`, `app/setup.rs`, `app/keys.rs`. The signal dialog fixes its targets
+when it opens (`Stop`: pid and start time, and what a single target had started); `act::kill_exact`
+checks the start time through a pidfd, so a process that took a pid over is never signalled. In
+setup every control is a `Ctl` with a place on its page: a click presses it, the arrows walk the
+places and Space presses. The keys sheet is `keymap::HELP`; a test presses every key on it.
+
 GPUI: `app/mod.rs` (`AmApp`: state, `Moment` = what is on screen, action handling),
-`app/{top,meters,charts,procs,detail,overlays,battery}.rs` (regions; `battery.rs` is the
+`app/{top,meters,charts,procs,detail,overlays,signal,setup,keys,battery}.rs` (regions; `battery.rs` is the
 `B` view), `app/paint.rs` (canvas
 lines/areas), `app/kit.rs` (small styled pieces).
 
@@ -86,7 +92,8 @@ shown (on the Surface Laptop 4 it reads about half the battery's draw).
 ## Look
 
 The design is Lumen; Ash has the same layout, sizes and type in its own colours.
-`--theme NAME` fixes the theme. Otherwise the app reads `$XDG_STATE_HOME/ashd/theme` (the
+`--theme NAME` fixes the theme, else one picked in Setup (`theme` in `settings.json`) does.
+Otherwise the app reads `$XDG_STATE_HOME/ashd/theme` (the
 shell's current theme) at start and polls its mtime once a second; a name it does not have
 leaves the current one. Views use the roles of `theme(cx)` (documented on `Theme`), never hex
 values. The five load colours are `prism`: colour is always a load, never a state.

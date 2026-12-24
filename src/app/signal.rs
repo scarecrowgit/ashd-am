@@ -346,7 +346,10 @@ pub fn view(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(8.))
-        .mt(px(20.))
+        .flex_none()
+        .pt(px(20.))
+        .px(px(24.))
+        .pb(px(20.))
         .child(send)
         .child(big(kit::button("cancel", "Cancel", false, cx)).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx))))
         .child(kit::spacer())
@@ -357,15 +360,16 @@ pub fn view(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             div()
                 .id("signal")
                 .w_full()
+                .min_h_0()
                 .overflow_y_scroll()
                 .pt(px(22.))
                 .px(px(24.))
-                .pb(px(20.))
                 .child(div().text_size(px(26.)).line_height(px(31.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(stop.title()))
                 .child(div().mt(px(4.)).mb(px(16.)).text_size(px(14.)).line_height(px(21.)).text_color(t.fg_muted).child(text))
-                .child(div().flex().gap(px(28.)).when(one_column, |d| d.flex_col().gap(px(16.))).child(list).child(all))
-                .child(buttons),
+                .child(div().flex().gap(px(28.)).when(one_column, |d| d.flex_col().gap(px(16.))).child(list).child(all)),
         )
+        // always in sight, whatever scrolls above them
+        .child(buttons)
         .into_any_element()
 }
 

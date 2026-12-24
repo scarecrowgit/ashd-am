@@ -259,7 +259,7 @@ pub struct Settings {
     pub boxes: Boxes,
     pub cpu_style: CpuStyle,
     /// (dialogs) The processor row of the history shows every core.
-    pub core_map: bool,
+    pub every_core: bool,
     /// (dialogs) A theme picked in Setup; `None` follows the shell.
     pub theme: Option<String>,
     pub density: Density,
@@ -278,7 +278,7 @@ impl Default for Settings {
             display: Display::default(),
             boxes: Boxes::default(),
             cpu_style: CpuStyle::Bar,
-            core_map: false,
+            every_core: false,
             theme: None,
             density: Density::Normal,
             screens: default_screens(),
@@ -396,9 +396,9 @@ mod tests {
     fn setup_choices_survive_a_restart() {
         // a file from before they existed
         let old: Settings = serde_json::from_str(r#"{"display": {"tree": false}}"#).unwrap();
-        assert!(old.display.watts && !old.display.sum && !old.display.shadow && !old.core_map);
+        assert!(old.display.watts && !old.display.sum && !old.display.shadow && !old.every_core);
         assert_eq!((old.density, old.own_theme()), (Density::Normal, None));
-        let mut s = Settings { density: Density::Loose, core_map: true, theme: Some("ash".into()), ..Default::default() };
+        let mut s = Settings { density: Density::Loose, every_core: true, theme: Some("ash".into()), ..Default::default() };
         for (id, _, _) in DISPLAY_OPTS {
             s.display.toggle(id);
         }
