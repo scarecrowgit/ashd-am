@@ -527,15 +527,10 @@ pub fn view(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement 
     let info = snap.battery.clone().unwrap_or_default();
     let p = snap.power.clone().unwrap_or_default();
     let full = info.full.map(f64::from).filter(|f| *f > 0.0).or(r.full);
-    // now, wherever the time cursor stands: the last five minutes for the time left (from the
-    // long tier until the fine one covers them, as `AmApp::moment` does), five seconds for the
+    // now, wherever the time cursor stands: the last five minutes for the time left (as
+    // the loads count it), five seconds for the
     // shares (RAPL's own average)
-    let avg = |s: f64| {
-        let h = app.hist.read().ok()?;
-        let fine = h.power_fine();
-        let covers = fine.first().is_some_and(|f| f.t <= p.t - s) || h.power().is_empty() || s < 60.0;
-        power::avg_draw(if covers { fine } else { h.power() }, p.t, s)
-    };
+    let avg = |s: f64| app.hist.read().ok()?.avg_draw(p.t, s);
     let (steady, draw) = if p.discharging() { (avg(300.0).or(p.watts), avg(5.0).or(p.watts)) } else { (p.watts, None) };
     let draw = draw.map(f64::from);
 

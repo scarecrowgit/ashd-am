@@ -402,24 +402,9 @@ pub fn parse_passwd(s: &str) -> HashMap<u32, String> {
     m
 }
 
-/// /proc/cpuinfo → (model name, physical cores).
-pub fn parse_cpuinfo(s: &str) -> (String, usize) {
-    let mut model = String::new();
-    let mut cores: std::collections::HashSet<(String, String)> = Default::default();
-    let mut phys = String::new();
-    for line in s.lines() {
-        let Some((k, v)) = line.split_once(':') else { continue };
-        let (k, v) = (k.trim(), v.trim());
-        match k {
-            "model name" if model.is_empty() => model = v.to_string(),
-            "physical id" => phys = v.to_string(),
-            "core id" => {
-                cores.insert((phys.clone(), v.to_string()));
-            }
-            _ => {}
-        }
-    }
-    (model, cores.len())
+/// /proc/cpuinfo → the model's name.
+pub fn parse_cpu_model(s: &str) -> String {
+    s.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim() == "model name").map(|(_, v)| v.trim().to_string()).unwrap_or_default()
 }
 
 /// `pp_dpm_sclk`: the line marked `*` → MHz.
@@ -680,10 +665,12 @@ mod tests {
         assert_eq!(parse_vmstat("nr_free 1\noom_kill 3\noom_kill_x 9\n", "oom_kill"), 3);
         let pw = parse_passwd("root:x:0:0::/root:/bin/sh\nuser:x:1000:100::/home/user:/bin/zsh\n");
         assert_eq!(pw[&1000], "user");
-        let (m, c) = parse_cpuinfo(
-            "processor: 0\nmodel name\t: AMD Ryzen\nphysical id: 0\ncore id: 0\nprocessor: 1\nphysical id: 0\ncore id: 0\nprocessor: 2\nphysical id: 0\ncore id: 1\n",
-        );
-        assert_eq!((m.as_str(), c), ("AMD Ryzen", 2));
+        assert_eq!(parse_cpu_model("processor: 0
+model name	: AMD Ryzen
+core id: 0
+processor: 1
+model name	: AMD Ryzen
+"), "AMD Ryzen");
         assert_eq!(parse_dpm_current("0: 500Mhz\n1: 1200Mhz *\n2: 2600Mhz\n"), Some(1200));
         assert_eq!(
             parse_drm_fdinfo("pos: 0\ndrm-driver: amdgpu\ndrm-client-id: 42\ndrm-engine-gfx: 1000 ns\ndrm-engine-compute: 500 ns\ndrm-engine-dma: 7 ns\n"),

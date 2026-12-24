@@ -104,9 +104,9 @@ pub struct AmApp {
     sig_buf: String,
     pub setup_tab: usize,
     pub setup_screen: usize,
-    /// (dialogs) What the open signal dialog is about.
+    /// What the open signal dialog is about.
     pub stop: signal::Stop,
-    /// (dialogs) Setup: the control the arrows are on (`None`: on the page names), the open
+    /// Setup: the control the arrows are on (`None`: on the page names), the open
     /// theme menu, the page's scroll and whether to bring the control into view.
     pub setup_at: Option<setup::Ctl>,
     pub setup_menu: bool,
@@ -141,7 +141,7 @@ pub struct AmApp {
     inspect_task: Option<Task<()>>,
     pub strace: Option<Strace>,
     pub strace_err: Option<String>,
-    // panel: what the panel of the chosen process keeps
+    // what the panel of the chosen process keeps
     panel: detail::Panel,
     strace_tx: mpsc::Sender<()>,
     theme_forced: bool,
@@ -152,7 +152,7 @@ pub struct AmApp {
 impl AmApp {
     pub fn new(theme_forced: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = Settings::load();
-        // (dialogs) a theme picked in Setup, unless the command line names one
+        // a theme picked in Setup, unless the command line names one
         if let Some(name) = s.own_theme().filter(|_| !theme_forced) {
             cx.set_global(Theme::resolved(name, cx));
         }
@@ -257,7 +257,6 @@ impl AmApp {
             inspect_task: None,
             strace: None,
             strace_err: None,
-            // panel
             panel: detail::Panel::default(),
             strace_tx,
             theme_forced,
@@ -288,7 +287,7 @@ impl AmApp {
             && !snap.procs.iter().any(|r| r.pid == f)
         {
             self.follow = None;
-            self.toast("followed process exited".into());
+            self.toast("The process it followed has ended".into());
         }
         self.snap = Some(snap);
         if let Some((pid, at)) = self.inspect_at
@@ -463,7 +462,10 @@ impl AmApp {
             self.sel = Some(f);
         }
         let mut sel = self.sel.and_then(|p| vis.iter().position(|v| rows[v.ix].pid == p));
-        if sel.is_none() && !vis.is_empty() {
+        // a process that did not run at a moment of the past stays chosen: it is there again
+        // when the cursor moves on
+        let elsewhere = !live && self.sel.is_some_and(|p| !rows.iter().any(|r| r.pid == p));
+        if sel.is_none() && !vis.is_empty() && !elsewhere {
             sel = Some(0);
             self.sel = Some(rows[vis[0].ix].pid);
         }
@@ -481,7 +483,7 @@ impl AmApp {
         }
         self.scroll_top = self.scroll_top.min(vis.len().saturating_sub(page.min(vis.len())));
 
-        // battery: live sample, or the one nearest the cursor; series over the window
+        // live sample, or the one nearest the cursor; series over the window
         let has_bat = snap.as_ref().is_some_and(|s| s.battery.is_some());
         let (mut power_now, mut avg_draw, mut pseries, mut pgap) = (None, None, None, None);
         if has_bat && let Ok(h) = self.hist.read() {
@@ -489,9 +491,7 @@ impl AmApp {
             if power_now.is_none() && !live {
                 pgap = power::gap_at(h.power(), t);
             }
-            let fine = h.power_fine();
-            let src = if fine.first().is_some_and(|f| f.t <= t - 300.0) || h.power().is_empty() { fine } else { h.power() };
-            avg_draw = power::avg_draw(src, t, 300.0).or_else(|| power::avg_draw(h.power(), t, 300.0));
+            avg_draw = h.avg_draw(power_now.as_ref().filter(|_| live).map_or(t, |p| p.t), 300.0);
             pseries = Some(match &self.power_series {
                 Some((w, v, s)) if *w == win && (*v == version || self.paused) => s.clone(),
                 _ => {
@@ -587,7 +587,8 @@ impl AmApp {
     }
 
     fn apply_with(&mut self, a: Action, m: &Moment, window: &mut Window, cx: &mut Context<Self>) {
-        let si = m.sel.unwrap_or(0) as isize;
+        // before the first row while the chosen process is not in the list
+        let si = m.sel.map_or(-1, |s| s as isize);
         let cols: Vec<ColId> = self.s.cols().to_vec();
         match a {
             Action::MoveSel(d) => self.move_sel(m, si + d as isize),
@@ -645,7 +646,6 @@ impl AmApp {
                 self.mi = self.s.layout().unwrap_or(0);
                 self.open_modal(Modal::Layout);
             }
-            // loads
             Action::Layout(i) => self.set_layout(i, cx),
             Action::IfaceMenu => {
                 self.mi = self.iface_index();
@@ -712,6 +712,11 @@ impl AmApp {
                 }
                 self.save_settings(cx);
             }
+            // history
+            Action::EveryCore => {
+                self.s.every_core = !self.s.every_core;
+                self.save_settings(cx);
+            }
             Action::IfaceNext => self.iface = self.iface.wrapping_add(1),
             Action::NextScreen | Action::PrevScreen => {
                 let n = self.s.screens.len();
@@ -758,11 +763,11 @@ impl AmApp {
                 self.finding = false;
                 self.reveal = true;
             }
-            // (dialogs) Esc closes the theme menu before the dialog
+            // Esc closes the theme menu before the dialog
             Action::Close if self.modal == Some(Modal::Setup) && self.setup_menu => self.setup_menu = false,
             Action::Close => self.modal = None,
             Action::ModalMove(d) => match self.modal {
-                // battery: the view scrolls
+                // the view scrolls
                 Some(Modal::Battery) => {
                     let (at, max) = (self.battery_scroll.offset(), self.battery_scroll.max_offset().height);
                     let y = (at.y - gpui::px(d as f32 * 40.)).clamp(-max, gpui::px(0.));
@@ -809,7 +814,6 @@ impl AmApp {
                 }
             }
             Action::SetupTab(d) => self.setup_page(d),
-            // (dialogs)
             Action::SigPlain(d) => {
                 self.sig_buf.clear();
                 self.sig = signal::plain_step(self.sig, d);
@@ -856,7 +860,7 @@ impl AmApp {
         cx.notify();
     }
 
-    /// loads: how many network interfaces there are, and which of them is on screen.
+    /// how many network interfaces there are, and which of them is on screen.
     pub fn iface_count(&self) -> usize {
         self.snap.as_ref().map_or(0, |s| s.ifaces.len())
     }
@@ -916,8 +920,8 @@ impl AmApp {
 
     fn finish(&mut self, what: String, outcome: Outcome, cx: &mut Context<Self>) {
         match outcome {
-            Outcome::Done => self.toast(what),
-            Outcome::Gone => self.toast("no such process".into()),
+            Outcome::Done => self.toast(format!("{what}, done")),
+            Outcome::Gone => self.toast("It has already ended".into()),
             Outcome::Failed(e) => self.toast(format!("{what}: {e}")),
             Outcome::Denied(cmd) => {
                 let shown = format!("pkexec {}", cmd.join(" "));
@@ -927,8 +931,8 @@ impl AmApp {
                     let r = task.await;
                     this.update(cx, |app, cx| {
                         app.toast(match r {
-                            Ok(()) => format!("{shown} · done"),
-                            Err(e) => format!("{shown} · {e}"),
+                            Ok(()) => format!("{shown}, done"),
+                            Err(e) => format!("{shown}: {e}"),
                         });
                         cx.notify();
                     })
@@ -941,7 +945,10 @@ impl AmApp {
 
     pub fn renice(&mut self, m: &Moment, d: i32, cx: &mut Context<Self>) {
         let ts = self.targets(m);
-        let Some(first) = ts.first().copied() else { return };
+        let Some(first) = ts.first().copied() else {
+            self.toast("No process is chosen".into());
+            return;
+        };
         let cur = m.rows.iter().find(|r| r.pid == first).map(|r| r.nice).unwrap_or(0);
         let nice = (cur + d).clamp(-20, 19);
         let mut denied: Vec<u32> = Vec::new();
@@ -1033,7 +1040,7 @@ impl Render for AmApp {
                 self.load_inspect(pid, cx);
             }
         }
-        // panel: its own reads, and no trace goes on behind another process
+        // its own reads, and no trace goes on behind another process
         detail::sync(self, &m, cx);
         let boxes = self.s.boxes;
         let only_side = self.widths.narrow && self.side_open;
@@ -1051,7 +1058,7 @@ impl Render for AmApp {
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
             .overflow_hidden();
-        // battery: its view takes the whole window
+        // its view takes the whole window
         if self.modal == Some(Modal::Battery) {
             if self.has_battery() {
                 return root.child(battery::view(self, &m, cx));

@@ -78,7 +78,7 @@ pub enum Modal {
     Sort,
     /// The layout dropdown in the top line.
     Layout,
-    /// loads: the interface dropdown under "Network".
+    /// the interface dropdown under "Network".
     Iface,
     /// The battery view, in place of the whole window (only on a machine with a battery).
     Battery,
@@ -160,7 +160,7 @@ pub enum Action {
     SortMenu,
     UserMenu,
     LayoutMenu,
-    // loads: one of `settings::LAYOUTS`, the interface dropdown
+    // one of `settings::LAYOUTS`, the interface dropdown
     Layout(usize),
     IfaceMenu,
     Battery,
@@ -184,6 +184,8 @@ pub enum Action {
     PrevScreen,
     ClearFilter,
     Tab(DetailTab),
+    // history: every core over time, or all together
+    EveryCore,
     // act
     Nice(i32),
     TagMove,
@@ -201,10 +203,10 @@ pub enum Action {
     ModalPick,
     SigDigit(u8),
     SetupTab(i32),
-    // (dialogs) signal: the plain words up and down, "Also what it started"
+    // signal: the plain words up and down, "Also what it started"
     SigPlain(i32),
     SigDeep,
-    // (dialogs) setup: the arrows, a column up or down, press what they are on
+    // setup: the arrows, a column up or down, press what they are on
     SetupMove(i32, i32),
     SetupShift(i32),
     SetupPress,
@@ -262,7 +264,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     _ => None,
                 },
                 Modal::Help => None,
-                // battery: the arrows scroll
+                // the arrows scroll
                 Modal::Battery => match p.key {
                     Key::Down => Some(A::ModalMove(1)),
                     Key::Up => Some(A::ModalMove(-1)),
@@ -298,7 +300,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::F(8) => A::Nice(1),
                 Key::F(9) => A::Kill,
                 Key::F(10) => A::Quit,
-                // loads: Ctrl and a number picks a layout, never a part
+                // Ctrl and a number picks a layout, never a part
                 Key::Char(c @ '1'..='4') if p.ctrl => A::Layout(c as usize - '1' as usize),
                 Key::Char('0'..='9') if p.ctrl => return None,
                 Key::Char(c) => match c {
@@ -347,6 +349,8 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '6' => A::ToggleBox(Box_::Hist),
                     '7' => A::ToggleBox(Box_::Bat),
                     'b' | 'B' => A::Battery,
+                    // history
+                    'g' => A::EveryCore,
                     'N' => A::IfaceNext,
                     _ => return None,
                 },
@@ -531,6 +535,7 @@ mod tests {
         assert_eq!(action(Mode::Main, key("f9", None, false)), Some(Action::Kill));
         assert_eq!(action(Mode::Main, key("tab", None, true)), Some(Action::PrevScreen));
         assert_eq!(m("y", "y", false), None);
+        assert_eq!(m("g", "g", false), Some(Action::EveryCore));
         assert_eq!(m("b", "B", true), Some(Action::Battery));
         for (k, b) in [("1", Box_::Cpu), ("2", Box_::Mem), ("4", Box_::Gpu), ("5", Box_::Disk), ("6", Box_::Hist), ("7", Box_::Bat)] {
             assert_eq!(m(k, k, false), Some(Action::ToggleBox(b)));
@@ -569,10 +574,6 @@ mod tests {
         assert_eq!(action(Mode::Modal(Modal::Help), key("/", Some("?"), true)), Some(Action::Close));
     }
 
-    /// (dialogs) Keys on the sheet that another part of the redesign binds. For the
-    /// integrator: empty this once they are bound.
-    const NOT_YET: &[&str] = &["7", "Ctrl+1..4", "G"];
-
     #[test]
     fn every_key_on_the_sheet_does_something() {
         let press = |k: &str| {
@@ -595,7 +596,13 @@ mod tests {
             key(&name, (name.chars().count() == 1).then(|| if shift { name.to_uppercase() } else { name.clone() }).as_deref(), shift)
         };
         for (group, rows) in HELP {
-            for r in rows.iter().filter(|r| !NOT_YET.contains(&r.keys)) {
+            for r in rows.iter() {
+                if r.keys == "Ctrl+1..4" {
+                    for (i, k) in ["1", "2", "3", "4"].iter().enumerate() {
+                        assert_eq!(action(Mode::Main, from_gpui(k, None, false, true, false)), Some(Action::Layout(i)));
+                    }
+                    continue;
+                }
                 // "!" starts a pattern in the search line
                 let mode = if r.keys == "!" { Mode::Find } else { Mode::Main };
                 for k in r.keys.split(' ') {

@@ -45,7 +45,7 @@ pub fn kill(pid: u32, sig: i32) -> Outcome {
     }
 }
 
-/// (dialogs) When a process started: clock ticks since boot, and the same in seconds.
+/// When a process started: clock ticks since boot, and the same in seconds.
 pub fn started(pid: u32) -> Option<(u64, f64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let ticks = crate::sys::procfs::parse_pid_stat(&stat)?.starttime;
@@ -54,7 +54,7 @@ pub fn started(pid: u32) -> Option<(u64, f64)> {
     Some((ticks, ticks as f64 / per_sec as f64))
 }
 
-/// (dialogs) [`kill`] for one certain process: the pid and the start time from [`started`].
+/// [`kill`] for one certain process: the pid and the start time from [`started`].
 /// If the pid is free or belongs to a newer process, nothing is sent (`Gone`). The pidfd is
 /// taken before the check and used after it, so the pid cannot change hands in between.
 pub fn kill_exact(pid: u32, start: u64, sig: i32) -> Outcome {

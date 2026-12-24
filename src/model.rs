@@ -137,14 +137,14 @@ pub struct GpuPoint {
     /// rpm
     #[serde(rename = "f")]
     pub fan: f32,
-    // loads: the other engines, % (None: this card does not tell)
+    // the other engines, % (None: this card does not tell)
     #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
     pub video: Option<f32>,
     #[serde(rename = "cp", default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<f32>,
 }
 
-/// loads: the busiest whole disk of a moment (the one with `/` unless another is clearly busier).
+/// the busiest whole disk of a moment (the one with `/` unless another is clearly busier).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiskPoint {
     #[serde(rename = "n")]
@@ -160,7 +160,7 @@ pub struct DiskPoint {
     pub temp: Option<f32>,
 }
 
-/// loads: mean of the values there are.
+/// mean of the values there are.
 fn mean(v: impl Iterator<Item = Option<f32>>) -> Option<f32> {
     let (s, n) = v.flatten().fold((0.0, 0u32), |(s, n), x| (s + x, n + 1));
     (n > 0).then(|| s / n as f32)
@@ -218,10 +218,10 @@ pub struct SysFrame {
     /// processes, threads, kernel threads, running
     #[serde(default)]
     pub tasks: [u32; 4],
-    /// loads: °C per die ([`Machine::dies`]); empty when the sensors do not tell them apart.
+    /// °C per die ([`Machine::dies`]); empty when the sensors do not tell them apart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dtemp: Vec<f32>,
-    /// loads: the busiest disk.
+    /// the busiest disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskPoint>,
 }
@@ -316,7 +316,6 @@ impl SysFrame {
             out.freq = Some(fq / fq_n);
         }
         out.tasks = tasks.map(|v| v.round() as u32);
-        // loads
         let dies = frames.iter().map(|f| f.dtemp.len()).max().unwrap_or(0);
         out.dtemp = (0..dies).filter_map(|i| mean(frames.iter().map(|f| f.dtemp.get(i).copied()))).collect();
         if let Some(name) = frames.iter().rev().find_map(|f| f.disk.as_ref()).map(|d| d.name.clone()) {
@@ -482,7 +481,7 @@ pub struct IfaceInfo {
     pub name: String,
     pub addr: String,
     pub link: String,
-    /// loads: it has a carrier or an address.
+    /// it has a carrier or an address.
     pub up: bool,
 }
 
@@ -490,7 +489,6 @@ pub struct IfaceInfo {
 pub struct GpuInfo {
     pub name: String,
     pub driver: String,
-    // loads
     /// Part of the processor: no memory, heat, fan or power readings of its own.
     pub integrated: bool,
     /// The highest clock, MHz (0: unknown).
@@ -505,16 +503,12 @@ pub struct Machine {
     pub host: String,
     pub me_uid: u32,
     pub cpu_model: String,
-    // loads: the old meter boxes were the last to use it
-    #[allow(dead_code)]
-    pub phys_cores: usize,
     pub ncpu: usize,
-    /// CPUs sharing cpu0's L3 ("ccd 0").
-    // panel: reads the dies itself (`inspect::topology`)
-    #[allow(dead_code)]
-    pub ccd0: Vec<usize>,
-    /// loads: the CPUs of each die (those that share an L3 cache), every CPU in exactly one.
+    /// The CPUs of each die (those that share an L3 cache), every one that is online in
+    /// exactly one. The loads, the history and the Cores tab all go by it.
     pub dies: Vec<Vec<usize>>,
+    /// The first thread of every physical core.
+    pub first_threads: Vec<usize>,
     pub gpu: Option<GpuInfo>,
 }
 

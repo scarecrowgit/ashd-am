@@ -182,6 +182,16 @@ fn argument_text(r: &ProcRow) -> String {
     short(r.cmd.split_once(' ').map(|x| x.1.trim()).unwrap_or(""))
 }
 
+/// The name of a process that is not among the rows of the moment.
+fn name_of(app: &AmApp, m: &Moment, pid: u32) -> String {
+    let live = m.snap.as_ref().and_then(|s| s.procs.iter().find(|r| r.pid == pid)).map(|r| r.name.to_string());
+    let past = || {
+        let h = app.hist.read().ok()?;
+        h.metas.values().filter(|x| x.pid == pid).max_by(|a, b| a.last_t.total_cmp(&b.last_t)).map(|x| x.name.to_string())
+    };
+    live.or_else(past).unwrap_or_else(|| format!("Process {pid}"))
+}
+
 /// When the process (of this row) ended, if it did.
 fn ended(app: &AmApp, m: &Moment, r: &ProcRow) -> Option<f64> {
     let key = if r.kind == Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid)?.key } else { r.key };
@@ -216,7 +226,12 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         }))
     });
     let Some(r) = m.sel_row().cloned() else {
-        return frame.px(px(20.)).py(px(18.)).children(back).child(small("Nothing ran at this moment.", t.subtle, cx)).into_any_element();
+        // the chosen one may have run at another moment
+        let text = match app.sel.filter(|_| !m.rows.is_empty()) {
+            Some(pid) => format!("{} did not run at this moment.", name_of(app, m, pid)),
+            None => "Nothing ran at this moment.".into(),
+        };
+        return frame.px(px(20.)).py(px(18.)).children(back).child(sentence(text, t.subtle)).into_any_element();
     };
     let owner = r.owner_pid();
     let over = ended(app, m, &r).map(|at| format!("It ended at {}", when(at, m.now)));
@@ -254,7 +269,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         (DetailTab::Env, _) => env(app, owner, r.kind == Kind::Kernel, cx),
         (DetailTab::Trace, _) => trace(app, m, &r, cx),
         (DetailTab::Locks, _) => locks(app, m, owner, cx),
-        (DetailTab::Affinity, _) => scroll(app, cores(app, owner, cx)),
+        (DetailTab::Affinity, _) => scroll(app, cores(app, m, owner, cx)),
         (DetailTab::Io, _) => scroll(app, disk(app, m, &r, cx)),
     };
 
@@ -866,12 +881,12 @@ fn trace(app: &mut AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> A
 
 // ── Cores ─────────────────────────────────────────────────────────────────
 
-fn cores(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
+fn cores(app: &AmApp, m: &Moment, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let Some(cur) = app.inspect.as_ref().filter(|i| i.pid == pid).and_then(|i| i.affinity.clone()) else {
         return note("Reading…", cx).into_any_element();
     };
-    let topo = inspect::topology();
+    let Some(machine) = m.snap.as_ref().map(|s| s.machine.clone()) else { return div().into_any_element() };
     let from1 = app.s.display.from1 as usize;
     let set = move |cpus: Vec<usize>| {
         move |app: &mut AmApp, cx: &mut Context<AmApp>| {
@@ -885,9 +900,9 @@ fn cores(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
             cx.notify();
         }
     };
-    let many = topo.dies.len() > 1;
+    let many = machine.dies.len() > 1;
     let mut col = div().child(heading("Which cores may it use?", cx).mb(px(14.)));
-    for (n, die) in topo.dies.iter().enumerate() {
+    for (n, die) in machine.dies.iter().enumerate() {
         let on = die.iter().filter(|c| cur.contains(c)).count();
         let caption = |s: String| mono(s, 11., cx).pt(px(1.)).line_height(px(16.)).text_color(t.subtle);
         let rows: Vec<Div> = die
@@ -943,12 +958,12 @@ fn cores(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
                 .child(div().flex().flex_col().gap(px(6.)).children(rows)),
         );
     }
-    let mut sets: Vec<(String, Vec<usize>)> = vec![("All".into(), topo.dies.concat())];
+    let mut sets: Vec<(String, Vec<usize>)> = vec![("All".into(), machine.dies.concat())];
     if many {
-        sets.extend(topo.dies.iter().enumerate().map(|(n, d)| (format!("Die {n}"), d.clone())));
+        sets.extend(machine.dies.iter().enumerate().map(|(n, d)| (format!("Die {n}"), d.clone())));
     }
-    if topo.first.len() < sets[0].1.len() {
-        sets.push(("One per core".into(), topo.first.clone()));
+    if machine.first_threads.len() < sets[0].1.len() {
+        sets.push(("One per core".into(), machine.first_threads.clone()));
     }
     col.child(div().flex().flex_wrap().gap(px(6.)).children(sets.into_iter().enumerate().map(|(i, (name, cpus))| {
         let f = set(cpus);

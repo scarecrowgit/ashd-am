@@ -464,6 +464,15 @@ impl History {
         self.power_fine.as_slices().0
     }
 
+    /// The mean draw on battery over the `span` seconds before `t`: from the fine tier when it
+    /// reaches that far back, else from the long one.
+    pub fn avg_draw(&self, t: f64, span: f64) -> Option<f32> {
+        let fine = self.power_fine();
+        let covers = fine.first().is_some_and(|f| f.t <= t - span) || self.power().is_empty() || span < 60.0;
+        let of = |frames| crate::power::avg_draw(frames, t, span);
+        of(if covers { fine } else { self.power() }).or_else(|| of(self.power()))
+    }
+
     /// The tier that covers a chart window best.
     pub fn power_for(&self, w: &Window) -> &[PowerFrame] {
         let fine = self.power_fine();

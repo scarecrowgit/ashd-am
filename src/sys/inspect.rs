@@ -4,10 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::sync::OnceLock;
 
 use super::procfs;
-use crate::format::parse_cpu_list;
 use crate::model::IoPrio;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,46 +76,6 @@ pub fn facts(pid: u32) -> Facts {
 pub fn unit_of(cgroup: &str) -> Option<String> {
     let path = cgroup.lines().find_map(|l| l.strip_prefix("0::").or_else(|| l.split_once(":name=systemd:").map(|x| x.1)))?;
     path.split('/').rev().find(|c| c.ends_with(".service") || c.ends_with(".scope")).map(str::to_string)
-}
-
-/// Which cores share a die (their last-level cache) and which share a physical core.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Topology {
-    /// The cores of each die, in order.
-    pub dies: Vec<Vec<usize>>,
-    /// The first thread of every physical core.
-    pub first: Vec<usize>,
-}
-
-/// Read once; `ASHD_AM_CPU_ROOT` replaces `/sys/devices/system/cpu`.
-pub fn topology() -> &'static Topology {
-    static T: OnceLock<Topology> = OnceLock::new();
-    T.get_or_init(|| {
-        let root = std::env::var("ASHD_AM_CPU_ROOT").unwrap_or_else(|_| "/sys/devices/system/cpu".into());
-        read_topology(|f| fs::read_to_string(format!("{root}/{f}")).ok())
-    })
-}
-
-fn read_topology(read: impl Fn(&str) -> Option<String>) -> Topology {
-    let online = read("online").map(|s| parse_cpu_list(&s)).unwrap_or_default();
-    let mut t = Topology::default();
-    for c in online {
-        if !t.dies.iter().any(|d| d.contains(&c)) {
-            // without a shared cache to go by, everything left is one die
-            match read(&format!("cpu{c}/cache/index3/shared_cpu_list")).map(|s| parse_cpu_list(&s)).filter(|l| l.contains(&c)) {
-                Some(l) => t.dies.push(l),
-                None => match t.dies.last_mut() {
-                    Some(d) => d.push(c),
-                    None => t.dies.push(vec![c]),
-                },
-            }
-        }
-        let twins = read(&format!("cpu{c}/topology/thread_siblings_list")).map(|s| parse_cpu_list(&s)).unwrap_or_default();
-        if twins.first().is_none_or(|f| *f == c) {
-            t.first.push(c);
-        }
-    }
-    t
 }
 
 pub fn environ(pid: u32) -> Result<Vec<(String, String)>, String> {
@@ -397,28 +355,6 @@ mod tests {
         let s = "1: FLOCK  ADVISORY  WRITE 3310 00:1a:12 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 3311 00:1a:12 0 EOF\n1: -> FLOCK  ADVISORY  WRITE 3312 00:1a:12 0 EOF\n2: POSIX  ADVISORY  READ 9101 103:02:777 0 EOF\n";
         assert_eq!(lock_waiters(s, 3310), [3311, 3312]);
         assert!(lock_waiters(s, 9101).is_empty());
-    }
-
-    #[test]
-    fn dies_and_cores() {
-        // a 7900X: two dies of six cores, the second threads after all the first ones
-        let two = |f: &str| {
-            let c: usize = f.strip_prefix("cpu")?.split('/').next()?.parse().ok()?;
-            let low = c % 12 < 6;
-            Some(if f.ends_with("thread_siblings_list") {
-                format!("{},{}\n", c % 12, c % 12 + 12)
-            } else if low {
-                "0-5,12-17\n".into()
-            } else {
-                "6-11,18-23\n".into()
-            })
-        };
-        let t = read_topology(|f| if f == "online" { Some("0-23\n".into()) } else { two(f) });
-        assert_eq!(t.dies, [vec![0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17], vec![6, 7, 8, 9, 10, 11, 18, 19, 20, 21, 22, 23]]);
-        assert_eq!(t.first, (0..12).collect::<Vec<_>>());
-        // nothing known about caches: one die
-        let t = read_topology(|f| (f == "online").then(|| "0-3".into()));
-        assert_eq!((t.dies.len(), t.dies[0].len(), t.first.len()), (1, 4, 4));
     }
 
     #[test]

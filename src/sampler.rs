@@ -47,7 +47,6 @@ struct Counters {
     disks: HashMap<String, (u64, u64)>,
     net: HashMap<String, (u64, u64)>,
     procs: HashMap<(u32, u64), PCount>,
-    // loads
     disk_ticks: HashMap<String, procfs::DiskTicks>,
     /// Client → busy ns of an integrated GPU's engines (3D, video, copy).
     engines: HashMap<u64, [u64; 3]>,
@@ -127,7 +126,7 @@ pub struct Sampler {
     ifaces_at: Instant,
     mounts: Vec<procfs::Mount>,
     mounts_at: Instant,
-    /// loads: the disk `/` is on, and the last temperature read of a disk (every 10 s at most,
+    /// the disk `/` is on, and the last temperature read of a disk (every 10 s at most,
     /// reading one can wake it).
     root_disk: String,
     disk_temp: HashMap<String, (Instant, Option<f32>)>,
@@ -493,7 +492,7 @@ impl Sampler {
         (f, splits)
     }
 
-    /// loads: the GPU's readings; an integrated one has its load only as engine times.
+    /// the GPU's readings; an integrated one has its load only as engine times.
     fn gpu_point(&self, prev: Option<&Counters>, cur: &Counters, g: &Gauges) -> Option<crate::model::GpuPoint> {
         let mut p = g.gpu.clone()?;
         if self.machine.gpu.as_ref().is_some_and(|i| i.integrated) {
@@ -514,7 +513,7 @@ impl Sampler {
         Some(p)
     }
 
-    /// loads: the disk under `/`, or another one that is clearly busier.
+    /// the disk under `/`, or another one that is clearly busier.
     fn disk_point(&mut self, prev: Option<&Counters>, cur: &Counters) -> Option<DiskPoint> {
         let prev = prev?;
         let ms = ((cur.t - prev.t) * 1000.0).max(1.0);

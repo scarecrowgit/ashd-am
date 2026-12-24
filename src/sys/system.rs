@@ -36,32 +36,44 @@ pub fn users() -> HashMap<u32, String> {
 pub fn machine() -> Machine {
     // SAFETY: getuid has no preconditions.
     let me_uid = unsafe { libc::getuid() };
-    let (model, phys) = read("/proc/cpuinfo").map(|s| procfs::parse_cpuinfo(&s)).unwrap_or_default();
+    let model = read("/proc/cpuinfo").map(|s| procfs::parse_cpu_model(&s)).unwrap_or_default();
     let ncpu = read("/proc/stat").map(|s| procfs::parse_proc_stat(&s).1.len()).unwrap_or(1).max(1);
-    let ccd0 = read("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list").map(|s| format::parse_cpu_list(&s)).unwrap_or_default();
+    let root = env_path("ASHD_AM_CPU_ROOT", "/sys/devices/system/cpu");
+    let cpus = online(&root, ncpu);
     Machine {
         host: hostname(),
         me_uid,
         cpu_model: format::short_cpu_model(&model),
-        phys_cores: if phys == 0 { ncpu } else { phys },
         ncpu,
-        ccd0,
-        dies: dies(&env_path("ASHD_AM_CPU_ROOT", "/sys/devices/system/cpu"), ncpu),
+        dies: dies(&root, &cpus),
+        first_threads: first_threads(&root, &cpus),
         gpu: find_gpu().map(|g| g.info()),
     }
 }
 
+/// The CPUs that run, out of the `ncpu` there is room for.
+fn online(root: &Path, ncpu: usize) -> Vec<usize> {
+    let v: Vec<usize> = read(root.join("online")).map(|s| format::parse_cpu_list(&s)).unwrap_or_default().into_iter().filter(|c| *c < ncpu).collect();
+    if v.is_empty() { (0..ncpu).collect() } else { v }
+}
+
+/// One CPU of every physical core: the first of those that share it.
+fn first_threads(root: &Path, cpus: &[usize]) -> Vec<usize> {
+    let twins = |c: usize| read(root.join(format!("cpu{c}/topology/thread_siblings_list"))).map(|s| format::parse_cpu_list(&s)).unwrap_or_default();
+    cpus.iter().copied().filter(|c| twins(*c).into_iter().find(|t| cpus.contains(t)).is_none_or(|f| f == *c)).collect()
+}
+
 /// The CPUs that share an L3 cache, in the order of their first CPU. Those the kernel says
 /// nothing about go to the first die.
-fn dies(root: &Path, ncpu: usize) -> Vec<Vec<usize>> {
+fn dies(root: &Path, cpus: &[usize]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = Vec::new();
     let mut lost = Vec::new();
-    for c in 0..ncpu {
+    for &c in cpus {
         if out.iter().any(|d| d.contains(&c)) {
             continue;
         }
         let list = read(root.join(format!("cpu{c}/cache/index3/shared_cpu_list"))).map(|s| format::parse_cpu_list(&s)).unwrap_or_default();
-        let die: Vec<usize> = list.into_iter().filter(|x| *x < ncpu && !out.iter().any(|d| d.contains(x))).collect();
+        let die: Vec<usize> = list.into_iter().filter(|x| cpus.contains(x) && !out.iter().any(|d| d.contains(x))).collect();
         if die.contains(&c) { out.push(die) } else { lost.push(c) }
     }
     match out.first_mut() {
@@ -580,9 +592,23 @@ mod tests {
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join("shared_cpu_list"), if c % 4 < 2 { "0-1,4-5\n" } else { "2-3,6-7\n" }).unwrap();
         }
-        assert_eq!(dies(&dir, 8), [vec![0, 1, 4, 5], vec![2, 3, 6, 7]]);
-        assert_eq!(dies(&dir, 9), [vec![0, 1, 4, 5, 8], vec![2, 3, 6, 7]], "one it knows nothing about");
-        assert_eq!(dies(&dir.join("none"), 3), [vec![0, 1, 2]]);
+        let to = |n: usize| (0..n).collect::<Vec<_>>();
+        assert_eq!(dies(&dir, &to(8)), [vec![0, 1, 4, 5], vec![2, 3, 6, 7]]);
+        assert_eq!(dies(&dir, &to(9)), [vec![0, 1, 4, 5, 8], vec![2, 3, 6, 7]], "one it knows nothing about");
+        assert_eq!(dies(&dir.join("none"), &to(3)), [vec![0, 1, 2]]);
+        // the second threads come after all the first ones; one core is switched off
+        for c in 0..8usize {
+            let d = dir.join(format!("cpu{c}/topology"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("thread_siblings_list"), format!("{},{}\n", c % 4, c % 4 + 4)).unwrap();
+        }
+        assert_eq!(online(&dir, 8), to(8));
+        assert_eq!(first_threads(&dir, &to(8)), to(4));
+        assert_eq!(first_threads(&dir.join("none"), &to(3)), to(3));
+        fs::write(dir.join("online"), "0-2,4-7\n").unwrap();
+        let cpus = online(&dir, 8);
+        assert_eq!(dies(&dir, &cpus), [vec![0, 1, 4, 5], vec![2, 6, 7]]);
+        assert_eq!(first_threads(&dir, &cpus), [0, 1, 2, 7]);
         let h = dir.join("hwmon/hwmon3");
         fs::create_dir_all(&h).unwrap();
         for (i, l, v) in [(1, "Tctl", 48000), (3, "Tccd1", 46000), (4, "Tccd2", 44500)] {

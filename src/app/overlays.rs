@@ -1,9 +1,9 @@
 //! The footer (keys, and what the app is doing or has just done) and what lies under every
 //! dialog: the scrim, the frame, the lit edge.
 
-use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, div, prelude::*, px};
+use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
 
-use super::kit::{self, keycap, sans};
+use super::kit::{self, keycap};
 use super::{AmApp, Moment};
 use crate::keymap::{Action, Modal};
 use crate::theme::{alpha, theme};
@@ -76,44 +76,6 @@ fn state_text(app: &AmApp, m: &Moment) -> String {
         Some(pid) => format!("Following {}", m.rows.iter().find(|r| r.pid == pid).map(|r| r.name.to_string()).unwrap_or_else(|| pid.to_string())),
         None => format!("Reads every {}", crate::format::interval(app.s.interval_ms)),
     }
-}
-
-/// A dialog card: big title, close button, the light along its top edge. `hint` is a quiet
-/// line of keys before the close button (may be empty).
-pub(super) fn dialog(title: &str, hint: &str, width: f32, cx: &mut Context<AmApp>) -> Div {
-    let t = theme(cx).clone();
-    div()
-        .w(px(width))
-        .min_w_0()
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.line_2)
-        .rounded(kit::R_XL)
-        .flex()
-        .flex_col()
-        .occlude()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(10.))
-                .pt(px(18.))
-                .pl(px(28.))
-                .pr(px(20.))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(26.))
-                        .line_height(px(32.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.strong)
-                        .whitespace_nowrap()
-                        .child(title.to_string()),
-                )
-                .child(sans(hint.to_string(), 13., cx).text_color(t.subtle))
-                .child(kit::icon_button("close", "icons/close.svg", 18., false, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx)))),
-        )
 }
 
 /// Under an open dropdown: a press anywhere else closes it (and does nothing else).

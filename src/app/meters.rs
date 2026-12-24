@@ -315,8 +315,8 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
     let (f, o, w, gone) = (&m.frame, &app.s.display, app.widths, gone(m));
     let color = t.prism[0];
     let load = if gone { NONE.to_string() } else { f.load.map(|l| if l < 10. { format!("{l:.2}") } else { format!("{l:.1}") }).join(" ") };
-    let rapl = m.snap.as_ref().and_then(|s| s.rapl).filter(|_| m.live);
-    let power = m.power.as_ref().filter(|_| !gone);
+    let rapl = m.snap.as_ref().and_then(|s| s.rapl).filter(|_| m.live && o.watts);
+    let power = m.power.as_ref().filter(|_| !gone && o.watts);
     let cores_w = rapl.map(|r| r.cores).or_else(|| power.and_then(|p| p.cores_w));
 
     // facts on the right of the head
@@ -645,18 +645,6 @@ fn disks(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
 
 // ── battery ───────────────────────────────────────────────────────────────────────────────
 
-/// Words for the battery's state at a sample.
-pub fn state_word(p: &PowerFrame) -> &'static str {
-    match p.status {
-        BatStatus::Discharging => "on battery",
-        BatStatus::Charging => "charging",
-        BatStatus::Full => "on charger · full",
-        BatStatus::Held => "on charger · not charging",
-        BatStatus::Unknown if p.plugged() => "on charger",
-        BatStatus::Unknown => "state unknown",
-    }
-}
-
 /// When the charger was taken out before `t`: the clock, with the day when it was not today.
 /// "no" on the charger, None when no sample is that old.
 fn unplugged(app: &AmApp, p: &PowerFrame, t: f64) -> Option<String> {
@@ -684,7 +672,7 @@ fn battery(app: &AmApp, m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -
     let mut rows: Vec<Row> = Vec::new();
     match (&m.power, &m.pgap) {
         (Some(p), _) => {
-            let time = |rate: Option<f32>| rate.and_then(|w| power::time_left(p, w)).map(format::span).unwrap_or_else(|| NONE.into());
+            let time = |rate: Option<f32>| rate.and_then(|w| power::time_left(p, w)).map(|s| format::span((s / 60.0).floor() * 60.0)).unwrap_or_else(|| NONE.into());
             match p.status {
                 BatStatus::Discharging => rows.push(row("Left", time(m.avg_draw.or(p.watts)), None)),
                 BatStatus::Charging => rows.push(row("Full in", time(p.watts), None)),
@@ -696,7 +684,7 @@ fn battery(app: &AmApp, m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -
             rows.extend(p.draw().map(|v| row("Draw", watts(v), of(v))));
             rows.extend(p.charge_rate().map(|v| row("Charging", watts(v), None)));
             rows.extend(m.avg_draw.filter(|_| p.discharging()).map(|v| row("Average", watts(v), of(v))));
-            rows.extend(p.pkg_w.map(|v| row("Processor", watts(v), of(v))));
+            rows.extend(p.pkg_w.filter(|_| app.s.display.watts).map(|v| row("Processor", watts(v), of(v))));
             rows.extend(info.cycles.map(|c| row("Cycles", c.to_string(), None)));
             rows.extend(unplugged(app, p, m.t).map(|u| row("Unplugged", u, None)));
         }

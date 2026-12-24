@@ -144,8 +144,7 @@ fn about(c: ColId) -> &'static str {
         ColId::Wr => "writes now",
         ColId::IoRead | ColId::IoWrite => "since its start",
         ColId::IoWait => "waits for the disk",
-        #[allow(unreachable_patterns)] // a column added later shows without words until it gets some
-        _ => "",
+        ColId::Cmd => "",
     }
 }
 

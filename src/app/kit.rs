@@ -250,13 +250,13 @@ pub fn toggle(on: bool, cx: &App) -> Div {
     div()
         .w(px(36.))
         .h(px(20.))
-        .p(px(3.))
+        .p(px(2.))
         .flex()
         .flex_none()
         .rounded(px(10.))
         .bg(if on { t.strong } else { t.line_2 })
         .when(on, |d| d.justify_end())
-        .child(div().size(px(14.)).rounded(px(7.)).bg(if on { t.bg } else { t.subtle }))
+        .child(div().size(px(16.)).rounded(px(8.)).bg(if on { t.bg } else { t.subtle }))
 }
 
 /// A dropdown: `items` in a card, painted over everything. Put it into the `relative()`
@@ -332,7 +332,7 @@ pub fn tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| Tip(text)).into()
 }
 
-// panel: a tooltip for what a line had to cut
+// a tooltip for what a line had to cut
 struct LongTip(SharedString);
 
 impl Render for LongTip {
@@ -392,7 +392,6 @@ fn lit(color: Hsla, from: f32) -> Background {
 
 /// The light over a load: 2 px along the top edge, as wide as the load (`frac`).
 /// A child of a load's `relative()` cell.
-#[allow(dead_code)]
 pub fn light_line(frac: f32, color: Hsla) -> Div {
     div().absolute().top(px(-1.)).left(px(-1.)).h(px(2.)).w(relative(frac.clamp(0.0, 1.0))).bg(lit(color, 0.3))
 }
@@ -403,37 +402,12 @@ pub fn bar(frac: f32, h: f32, color: Hsla, cx: &App) -> Div {
     div().flex_1().min_w_0().h(px(h)).bg(t.line_2).relative().child(div().absolute().left_0().top_0().bottom_0().w(relative(frac.clamp(0.0, 1.0))).bg(lit(color, 0.28)))
 }
 
-/// A segmented meter (used/shared/buffers/cache, usr/sys/nice/irq).
-pub fn stacked(parts: &[(f32, Hsla)], h: f32, cx: &App) -> Div {
-    let t = theme(cx);
-    let mut d = div().flex_1().min_w_0().h(px(h)).bg(t.line).flex().overflow_hidden();
-    for (f, c) in parts {
-        if *f > 0.0 {
-            d = d.child(div().h_full().w(relative(f.clamp(0.0, 1.0))).flex_none().bg(*c));
-        }
-    }
-    d
-}
-
-/// (dialogs) The card of a dialog without a header of its own. `overlays::modal` lays the
+/// The card of a dialog without a header of its own. `overlays::modal` lays the
 /// scrim under it and the lit edge over it, and keeps it inside the window: what may not
 /// fit goes into a scrolling child.
 pub fn dialog_card(width: f32, cx: &App) -> Div {
     let t = theme(cx);
     div().w(px(width)).min_w_0().flex().flex_col().bg(t.surface).border_1().border_color(t.line_2).rounded(R_XL).overflow_hidden().occlude()
-}
-
-/// Small square swatch.
-pub fn swatch(c: Hsla, size: f32) -> Div {
-    div().size(px(size)).flex_none().bg(c)
-}
-
-// loads: the old meter boxes were the last to use it
-#[allow(dead_code)]
-/// A box frame for the meters row.
-pub fn panel_box(cx: &App) -> Div {
-    let t = theme(cx);
-    div().min_w_0().border_1().border_color(t.line).rounded(R_MD).pt(px(9.)).px(px(12.)).pb(px(10.)).flex().flex_col().gap(px(7.)).overflow_hidden()
 }
 
 /// Set an arbitrary flex-grow with basis 0 (GPUI only has flex_1/flex_grow()=1).

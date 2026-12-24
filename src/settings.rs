@@ -84,7 +84,7 @@ pub struct Display {
     pub detail: bool,
     pub freq: bool,
     pub temp: bool,
-    /// (dialogs) The processor's watts, where they are measured.
+    /// The processor's watts, where they are measured.
     pub watts: bool,
     pub net_fixed: bool,
     pub mouse: bool,
@@ -205,7 +205,7 @@ pub struct Boxes {
     pub hist: bool,
     /// The battery meter and charts (only on a machine with a battery).
     pub bat: bool,
-    /// loads: the disks, a part of their own.
+    /// the disks, a part of their own.
     pub disk: bool,
 }
 
@@ -260,9 +260,9 @@ pub struct Settings {
     pub display: Display,
     pub boxes: Boxes,
     pub cpu_style: CpuStyle,
-    /// (dialogs) The processor row of the history shows every core.
+    /// The processor row of the history shows every core.
     pub every_core: bool,
-    /// (dialogs) A theme picked in Setup; `None` follows the shell.
+    /// A theme picked in Setup; `None` follows the shell.
     pub theme: Option<String>,
     pub density: Density,
     pub screens: Vec<Screen>,
@@ -307,7 +307,7 @@ impl Settings {
     pub fn fix(&mut self) {
         if self.version < 1 {
             migrate_screens(&mut self.screens);
-            // loads: bars were only what it started with
+            // bars were only what it started with
             if self.cpu_style == CpuStyle::Bar {
                 self.cpu_style = CpuStyle::Graph;
             }
@@ -331,7 +331,7 @@ impl Settings {
         LAYOUTS.iter().position(|(_, b)| Boxes { bat: self.boxes.bat, ..*b } == self.boxes)
     }
 
-    /// (dialogs) The theme picked in Setup, if it still exists.
+    /// The theme picked in Setup, if it still exists.
     pub fn own_theme(&self) -> Option<crate::theme::ThemeName> {
         self.theme.as_deref().and_then(crate::theme::ThemeName::from_label)
     }

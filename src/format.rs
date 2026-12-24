@@ -58,29 +58,6 @@ pub fn group(n: u64) -> String {
     out
 }
 
-// loads: the old meter boxes were the last to use it
-#[allow(dead_code)]
-/// Uptime like `9d 02:00` (or `02:00` under a day).
-pub fn uptime(sec: f64) -> String {
-    let s = sec.max(0.0) as u64;
-    let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
-    if d > 0 { format!("{d}d {h:02}:{m:02}") } else { format!("{h:02}:{m:02}") }
-}
-
-/// Elapsed time for the detail panel: `3d 04h`, `2h 05m`, `7m`.
-// panel: the old panel was its last user
-#[allow(dead_code)]
-pub fn elapsed(sec: f64) -> String {
-    let s = sec.max(0.0) as u64;
-    if s >= 86400 {
-        format!("{}d {:02}h", s / 86400, (s % 86400) / 3600)
-    } else if s >= 3600 {
-        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
-    } else {
-        format!("{}m", s / 60)
-    }
-}
-
 /// A span in words: `40 s`, `35 min`, `5 h 39 min` (whole hours from ten on), `4 d 6 h`.
 pub fn span(sec: f64) -> String {
     let s = sec.max(0.0).round() as u64;
@@ -153,14 +130,6 @@ pub fn clock_of(l: Local, f: ClockFmt) -> String {
         ClockFmt::Hm => format!("{:02}:{:02}", l.hour, l.min),
         ClockFmt::DayHm => format!("{} {:02}:{:02}", DAYS[l.wday as usize % 7], l.hour, l.min),
     }
-}
-
-/// `Nov 23`.
-// panel: the old panel was its last user
-#[allow(dead_code)]
-pub fn date(t: f64) -> String {
-    let l = local(t);
-    format!("{} {:02}", MONTHS[l.month as usize % 12], l.day)
 }
 
 /// `Thu 23 Nov`.
@@ -311,15 +280,6 @@ mod tests {
         assert_eq!(cputime(4360.0), "1:12:40");
         assert_eq!((percent(0.04), percent(64.13), percent(111.1)), ("0.0".into(), "64.1".into(), "111".into()));
         assert_eq!((group(7), group(521), group(2146), group(1234567)), ("7".into(), "521".into(), "2 146".into(), "1 234 567".into()));
-    }
-
-    #[test]
-    fn uptime_and_elapsed() {
-        assert_eq!(uptime(9.0 * 86400.0 + 7200.0), "9d 02:00");
-        assert_eq!(uptime(3600.0 + 60.0), "01:01");
-        assert_eq!(elapsed(3.0 * 86400.0 + 4.0 * 3600.0), "3d 04h");
-        assert_eq!(elapsed(7300.0), "2h 01m");
-        assert_eq!(elapsed(420.0), "7m");
     }
 
     #[test]
