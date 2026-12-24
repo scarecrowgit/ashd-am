@@ -556,7 +556,7 @@ fn ticks(w: &TimeWindow, range: RangeKind) -> Vec<(f32, String)> {
 
 // ── the block ─────────────────────────────────────────────────────────────
 
-fn text_w(window: &Window, text: &str, family: &gpui::SharedString, size: f32) -> f32 {
+pub(super) fn text_w(window: &Window, text: &str, family: &gpui::SharedString, size: f32) -> f32 {
     let text = format::one_line(text).into_owned();
     let run = TextRun { len: text.len(), font: font(family.clone()), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
     f32::from(window.text_system().shape_line(text.into(), px(size), &[run], None).width)

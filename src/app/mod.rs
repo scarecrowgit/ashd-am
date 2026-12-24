@@ -1252,7 +1252,7 @@ impl Render for AmApp {
                     })
                     .when(!self.widths.narrow || only_side, |d| d.child(detail::render(self, &m, cx))),
             )
-            .child(overlays::bottom_bar(self, &m, cx))
+            .child(overlays::bottom_bar(self, &m, window, cx))
             .when(self.modal.is_some_and(Modal::is_menu), |d| d.child(overlays::click_away(cx)))
             .children(overlays::modal(self, &m, cx))
     }
