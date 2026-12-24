@@ -10,6 +10,7 @@ use std::rc::Rc;
 use regex::Regex;
 
 use crate::columns::{ColId, compare};
+use crate::format::one_line;
 use crate::model::{Kind, ProcRow};
 
 #[derive(Clone, Debug)]
@@ -30,7 +31,8 @@ impl Default for Opts {
     }
 }
 
-/// The search: plain text matches name + command case-insensitively; `!re` is a regex.
+/// The search: plain text matches what a row shows (its name, its command on one line, the
+/// name with the arguments after it) case-insensitively; `!re` is a regex.
 pub enum Filter {
     All,
     Text(String),
@@ -76,10 +78,14 @@ impl Filter {
     }
 
     pub fn matches(&self, r: &ProcRow) -> bool {
+        let any = |hit: &dyn Fn(&str) -> bool| {
+            let cmd = one_line(&r.cmd);
+            hit(&r.name) || hit(&cmd) || (r.kind == Kind::Proc && cmd.split_once(' ').is_some_and(|(_, args)| hit(&format!("{} {}", r.name, args.trim()))))
+        };
         match self {
             Filter::All => true,
-            Filter::Text(t) => contains_ci(&r.name, t) || contains_ci(&r.cmd, t),
-            Filter::Regex(re) => re.is_match(&r.name) || re.is_match(&r.cmd),
+            Filter::Text(t) => any(&|s| contains_ci(s, t)),
+            Filter::Regex(re) => any(&|s| re.is_match(s)),
             Filter::Bad => false,
         }
     }
@@ -244,6 +250,20 @@ pub fn with_descendants(rows: &[ProcRow], pid: u32) -> Vec<u32> {
     out
 }
 
+/// The processes above `pid`, its parent first.
+pub fn ancestors(rows: &[ProcRow], pid: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut at = pid;
+    while let Some(r) = rows.iter().find(|r| r.pid == at) {
+        at = r.ppid;
+        if at == 0 || at == pid || out.contains(&at) {
+            break;
+        }
+        out.push(at);
+    }
+    out
+}
+
 /// Pids that have children among `rows` (for `*` collapse-all).
 pub fn parents(rows: &[ProcRow]) -> HashSet<u32> {
     let pids: HashSet<u32> = rows.iter().map(|r| r.pid).collect();
@@ -372,6 +392,18 @@ mod tests {
     }
 
     #[test]
+    fn a_search_finds_what_the_row_shows() {
+        let mut rows = vec![r(1, 0, "python3.14", 0.0, Kind::Proc)];
+        rows[0].cmd = "/bin/python3 -c import time\ntime.sleep(600)".into();
+        let finds = |q: &str| !build(&rows, &Opts::default(), &Filter::parse(q), &HashSet::new()).is_empty();
+        assert!(finds("import time time.sleep"), "a line break is shown as a space");
+        assert!(finds("!import.*sleep"));
+        assert!(finds("python3.14 -C import"), "the name with the arguments after it");
+        assert!(finds("/bin/python3 -c"));
+        assert!(!finds("timetime"));
+    }
+
+    #[test]
     fn hits_in_a_name() {
         assert_eq!(Filter::parse("web").hit("Isolated Web Co"), Some(9..12));
         assert_eq!(Filter::parse("!b.*n").hit("WebExtensions"), Some(2..12));
@@ -425,6 +457,8 @@ mod tests {
         let mut d = with_descendants(&rows, 2201);
         d.sort();
         assert_eq!(d, vec![2201, 2240, 3310]);
+        assert_eq!(ancestors(&rows, 2240), vec![2201, 812, 760, 1]);
+        assert!(ancestors(&rows, 1).is_empty() && ancestors(&rows, 9).is_empty());
         let p = parents(&rows);
         assert!(p.contains(&812) && p.contains(&1) && !p.contains(&3310));
     }

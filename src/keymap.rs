@@ -155,6 +155,8 @@ pub enum Action {
     Setup,
     SetupColors,
     Find,
+    /// The search line with `!` in it: by pattern.
+    FindPattern,
     /// The next match of a search; without one, the next network interface.
     Next,
     SortMenu,
@@ -310,6 +312,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     'S' | 'o' => A::Setup,
                     'C' => A::SetupColors,
                     '/' | '\\' | 'f' => A::Find,
+                    '!' => A::FindPattern,
                     'n' => A::Next,
                     't' => A::ToggleTree,
                     '<' | ',' => A::SortPrev,
@@ -540,6 +543,7 @@ mod tests {
         for (k, b) in [("1", Box_::Cpu), ("2", Box_::Mem), ("4", Box_::Gpu), ("5", Box_::Disk), ("6", Box_::Hist), ("7", Box_::Bat)] {
             assert_eq!(m(k, k, false), Some(Action::ToggleBox(b)));
         }
+        assert_eq!(m("1", "!", true), Some(Action::FindPattern));
         assert_eq!(m("8", "8", false), None);
         let ctrl = |k: &str| action(Mode::Main, from_gpui(k, None, false, true, false));
         assert_eq!((ctrl("1"), ctrl("4"), ctrl("5")), (Some(Action::Layout(0)), Some(Action::Layout(3)), None));
@@ -557,6 +561,7 @@ mod tests {
         assert_eq!(action(p, key("q", Some("q"), false)), Some(Action::PromptChar('q')));
         assert_eq!(action(p, key("f3", None, false)), Some(Action::MoveSel(1)));
         assert_eq!(action(p, key("n", Some("n"), false)), Some(Action::PromptChar('n')));
+        assert_eq!(action(p, key("1", Some("!"), true)), Some(Action::PromptChar('!')));
         assert_eq!(action(p, key("escape", None, false)), Some(Action::PromptCancel));
         let k = Mode::Modal(Modal::Kill);
         assert_eq!(action(k, key("9", Some("9"), false)), Some(Action::SigDigit(9)));
@@ -603,10 +608,8 @@ mod tests {
                     }
                     continue;
                 }
-                // "!" starts a pattern in the search line
-                let mode = if r.keys == "!" { Mode::Find } else { Mode::Main };
                 for k in r.keys.split(' ') {
-                    assert!(action(mode, press(k)).is_some(), "{group}, {}: {k} does nothing", r.what);
+                    assert!(action(Mode::Main, press(k)).is_some(), "{group}, {}: {k} does nothing", r.what);
                 }
             }
         }

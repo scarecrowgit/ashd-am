@@ -731,6 +731,13 @@ impl AmApp {
                 self.finding = true;
                 self.side_open = false;
             }
+            Action::FindPattern => {
+                if !self.filter.starts_with('!') {
+                    self.filter = "!".into();
+                }
+                self.finding = true;
+                self.side_open = false;
+            }
             Action::Next => {
                 if self.filter.is_empty() {
                     self.iface = self.iface.wrapping_add(1);
@@ -836,7 +843,7 @@ impl AmApp {
             }
             Action::ClearFilter if self.widths.narrow && self.side_open => self.side_open = false,
             Action::ClearFilter => {
-                self.filter.clear();
+                self.clear_search(m);
                 self.hover = None;
             }
             Action::Tab(tab) => self.set_tab(tab, m, cx),
@@ -872,12 +879,10 @@ impl AmApp {
             Action::PromptBack => {
                 self.filter.pop();
             }
+            // a "!" alone looks for nothing
+            Action::PromptDone if matches!(Filter::parse(&self.filter), Filter::All) => self.clear_search(m),
             Action::PromptDone => self.finding = false,
-            Action::PromptCancel => {
-                self.filter.clear();
-                self.finding = false;
-                self.reveal = true;
-            }
+            Action::PromptCancel => self.clear_search(m),
             // Esc closes the theme menu before the dialog
             Action::Close if self.modal == Some(Modal::Setup) && self.setup_menu => self.setup_menu = false,
             Action::Close => self.modal = None,
@@ -936,6 +941,26 @@ impl AmApp {
             Action::SigDeep => self.stop.deep = self.stop.has_kids() && !self.stop.deep,
             a @ (Action::SetupMove(..) | Action::SetupShift(_) | Action::SetupPress) => self.setup_key(a, window, cx),
         }
+    }
+
+    /// The whole list again, with the chosen process in sight.
+    fn clear_search(&mut self, m: &Moment) {
+        self.finding = false;
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.show_chosen(m);
+        }
+    }
+
+    /// The list changes its shape: unfold the branches the chosen process sits in and scroll
+    /// to it.
+    fn show_chosen(&mut self, m: &Moment) {
+        if let Some(pid) = self.sel {
+            for p in table::ancestors(&m.rows, pid) {
+                self.collapsed.remove(&p);
+            }
+        }
+        self.reveal = true;
     }
 
     fn open_modal(&mut self, m: Modal) {

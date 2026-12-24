@@ -71,11 +71,8 @@ pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
 fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
     let before = (app.sel, app.chosen.take());
     let m = app.moment();
-    let mut at = pid;
-    for _ in 0..64 {
-        let Some(r) = m.rows.iter().find(|r| r.pid == at) else { break };
-        at = r.ppid;
-        app.collapsed.remove(&at);
+    for p in table::ancestors(&m.rows, pid) {
+        app.collapsed.remove(&p);
     }
     let shows = |app: &mut AmApp| {
         app.choose(pid);
