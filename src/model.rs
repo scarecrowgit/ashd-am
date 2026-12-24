@@ -137,6 +137,33 @@ pub struct GpuPoint {
     /// rpm
     #[serde(rename = "f")]
     pub fan: f32,
+    // loads: the other engines, % (None: this card does not tell)
+    #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<f32>,
+    #[serde(rename = "cp", default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<f32>,
+}
+
+/// loads: the busiest whole disk of a moment (the one with `/` unless another is clearly busier).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskPoint {
+    #[serde(rename = "n")]
+    pub name: String,
+    /// % of the time it had work.
+    #[serde(rename = "b")]
+    pub busy: f32,
+    /// ms per request (None: there were none).
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<f32>,
+    /// °C
+    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<f32>,
+}
+
+/// loads: mean of the values there are.
+fn mean(v: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+    let (s, n) = v.flatten().fold((0.0, 0u32), |(s, n), x| (s + x, n + 1));
+    (n > 0).then(|| s / n as f32)
 }
 
 /// System totals at one moment (history unit; also part of every live snapshot).
@@ -191,6 +218,12 @@ pub struct SysFrame {
     /// processes, threads, kernel threads, running
     #[serde(default)]
     pub tasks: [u32; 4],
+    /// loads: °C per die ([`Machine::dies`]); empty when the sensors do not tell them apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtemp: Vec<f32>,
+    /// loads: the busiest disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskPoint>,
 }
 
 impl SysFrame {
@@ -272,6 +305,8 @@ impl SysFrame {
             gpu.temp /= gpu_n;
             gpu.sclk /= gpu_n;
             gpu.fan /= gpu_n;
+            gpu.video = mean(frames.iter().map(|f| f.gpu.as_ref()?.video));
+            gpu.copy = mean(frames.iter().map(|f| f.gpu.as_ref()?.copy));
             out.gpu = Some(gpu);
         }
         if ct_n > 0.0 {
@@ -281,6 +316,18 @@ impl SysFrame {
             out.freq = Some(fq / fq_n);
         }
         out.tasks = tasks.map(|v| v.round() as u32);
+        // loads
+        let dies = frames.iter().map(|f| f.dtemp.len()).max().unwrap_or(0);
+        out.dtemp = (0..dies).filter_map(|i| mean(frames.iter().map(|f| f.dtemp.get(i).copied()))).collect();
+        if let Some(name) = frames.iter().rev().find_map(|f| f.disk.as_ref()).map(|d| d.name.clone()) {
+            let same = || frames.iter().filter_map(|f| f.disk.as_ref()).filter(|d| d.name == name);
+            out.disk = Some(DiskPoint {
+                busy: mean(same().map(|d| Some(d.busy))).unwrap_or(0.0),
+                wait: mean(same().map(|d| d.wait)),
+                temp: mean(same().map(|d| d.temp)),
+                name,
+            });
+        }
         out
     }
 }
@@ -435,12 +482,21 @@ pub struct IfaceInfo {
     pub name: String,
     pub addr: String,
     pub link: String,
+    /// loads: it has a carrier or an address.
+    pub up: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct GpuInfo {
     pub name: String,
     pub driver: String,
+    // loads
+    /// Part of the processor: no memory, heat, fan or power readings of its own.
+    pub integrated: bool,
+    /// The highest clock, MHz (0: unknown).
+    pub clock_max: f32,
+    /// It has a fan, and that fan's top speed, rpm (0: unknown).
+    pub fan_max: Option<f32>,
 }
 
 /// Facts that do not change while the app runs.
@@ -449,10 +505,14 @@ pub struct Machine {
     pub host: String,
     pub me_uid: u32,
     pub cpu_model: String,
+    // loads: the old meter boxes were the last to use it
+    #[allow(dead_code)]
     pub phys_cores: usize,
     pub ncpu: usize,
     /// CPUs sharing cpu0's L3 ("ccd 0").
     pub ccd0: Vec<usize>,
+    /// loads: the CPUs of each die (those that share an L3 cache), every CPU in exactly one.
+    pub dies: Vec<Vec<usize>>,
     pub gpu: Option<GpuInfo>,
 }
 
@@ -518,5 +578,17 @@ mod tests {
         assert_eq!(m.net[0].down, 3.0);
         assert_eq!(m.tasks, [15, 0, 0, 2]);
         assert!(m.gpu.is_none());
+    }
+
+    #[test]
+    fn average_dies_and_disks() {
+        let d = |n: &str, busy, wait| Some(DiskPoint { name: n.into(), busy, wait, temp: Some(40.0) });
+        let f = |dtemp: Vec<f32>, disk| SysFrame { dtemp, disk, ..Default::default() };
+        let m = SysFrame::average(&[f(vec![40.0, 50.0], d("a", 90.0, None)), f(vec![], d("b", 10.0, Some(2.0))), f(vec![44.0, 52.0], d("b", 20.0, None))], 1.0);
+        assert_eq!(m.dtemp, [42.0, 51.0]);
+        assert_eq!(m.disk, d("b", 15.0, Some(2.0)));
+        // a frame stored before these fields existed
+        let old: SysFrame = serde_json::from_str(r#"{"t":1,"cpu":2,"mem":3,"gpu":{"u":1,"vu":1,"vt":8,"p":9,"pc":99,"c":40,"s":500,"f":0}}"#).unwrap();
+        assert!(old.disk.is_none() && old.dtemp.is_empty() && old.gpu.unwrap().video.is_none());
     }
 }

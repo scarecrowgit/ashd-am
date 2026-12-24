@@ -392,6 +392,8 @@ pub fn swatch(c: Hsla, size: f32) -> Div {
     div().size(px(size)).flex_none().bg(c)
 }
 
+// loads: the old meter boxes were the last to use it
+#[allow(dead_code)]
 /// A box frame for the meters row.
 pub fn panel_box(cx: &App) -> Div {
     let t = theme(cx);

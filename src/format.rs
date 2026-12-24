@@ -58,6 +58,8 @@ pub fn group(n: u64) -> String {
     out
 }
 
+// loads: the old meter boxes were the last to use it
+#[allow(dead_code)]
 /// Uptime like `9d 02:00` (or `02:00` under a day).
 pub fn uptime(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
