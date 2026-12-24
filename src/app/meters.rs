@@ -6,7 +6,7 @@
 
 use gpui::{AnyElement, Context, Div, FontWeight, Hsla, canvas, div, prelude::*, px};
 
-use super::kit::{self, Widths, bar, mono};
+use super::kit::{self, Tips, Widths, bar, mono};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format;
@@ -645,7 +645,7 @@ fn gpu(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &Context<AmApp>) -> Lo
         (false, false) => (info.driver.clone(), celsius(g.temp)),
     };
     let name = info.name.clone();
-    let left = div().id("gpu-name").flex_1().min_w_0().flex().child(source(left, t)).tooltip(move |_, cx| kit::tooltip(name.clone(), cx));
+    let left = div().id("gpu-name").flex_1().min_w_0().flex().child(source(left, t)).tip(cx, move |_, cx| kit::tooltip(name.clone(), cx));
     let mut body = vec![caption(left, right, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| r.draw(fmt, t, cx)));
     Load { share: if none { 0.0 } else { g.util / 100.0 }, color, head: head(if none { NONE.into() } else { percent(g.util) }, "", "Graphics", w, room, t), body, click: None }

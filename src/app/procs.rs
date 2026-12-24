@@ -9,7 +9,7 @@ use gpui::{
     div, prelude::*, px,
 };
 
-use super::kit::{self, mono};
+use super::kit::{self, Tips, mono};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::columns::{self, ColId, GAP, ORDERS, PAD};
@@ -248,7 +248,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         .pr(px(14.))
         .children(tables)
         .when(some, |d| {
-            d.child(kit::text_button("columns", false, false, cx).child("+").tooltip(|_, cx| kit::tooltip("Another set of columns", cx)).on_click(cx.listener(
+            d.child(kit::text_button("columns", false, false, cx).child("+").tip(cx, |_, cx| kit::tooltip("Another set of columns", cx)).on_click(cx.listener(
                 |app, _, window, cx| {
                     app.setup_tab = 2;
                     app.apply(Action::Setup, window, cx);

@@ -11,7 +11,7 @@ use gpui::{
     linear_gradient, prelude::*, px, relative, uniform_list,
 };
 
-use super::kit::{self, mono, sans};
+use super::kit::{self, Tips, mono, sans};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format;
@@ -364,7 +364,7 @@ fn footer(app: &AmApp, r: &ProcRow, over: Option<String>, cx: &mut Context<AmApp
     let step = |id: &'static str, icon, d: i32, what: &'static str| {
         kit::icon_button(id, icon, 16., false, cx)
             .w(px(if mid { 24. } else { 28. }))
-            .tooltip(move |_, cx| kit::tooltip(what, cx))
+            .tip(cx, move |_, cx| kit::tooltip(what, cx))
             .on_click(cx.listener(move |app, _, w, cx| app.apply(Action::Nice(d), w, cx)))
     };
     bar.child(btn("kill", stop).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Kill, w, cx))))
@@ -423,7 +423,7 @@ fn open_line(ix: usize, cells: Vec<(f32, String)>, text: Div, whole: String, cx:
         .gap(px(10.))
         .children(cells.into_iter().map(|(w, s)| num(s, t.subtle, cx).w(px(w)).flex_none()))
         .child(text)
-        .tooltip(move |_, cx| kit::long_tooltip(whole.clone(), cx))
+        .tip(cx, move |_, cx| kit::long_tooltip(whole.clone(), cx))
 }
 
 fn loading(app: &AmApp, pid: u32, cx: &Context<AmApp>) -> Option<AnyElement> {
@@ -599,7 +599,7 @@ fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, end: Option<f64>, cx: &mut Con
         .children(unit.map(|u| {
             let whole = u.clone();
             div().flex().gap(px(8.)).child(label("Unit")).child(
-                num_cut(u, t.fg, cx).line_height(px(19.)).id("unit").tooltip(move |_, cx| kit::long_tooltip(whole.clone(), cx)),
+                num_cut(u, t.fg, cx).line_height(px(19.)).id("unit").tip(cx, move |_, cx| kit::long_tooltip(whole.clone(), cx)),
             )
         }))
         .children(command.as_ref().map(|c| {

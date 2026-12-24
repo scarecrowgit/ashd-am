@@ -1240,6 +1240,7 @@ impl Render for AmApp {
                 self.load_inspect(pid, cx);
             }
         }
+        kit::cover(self.modal.is_some(), cx);
         // its own reads, and no trace goes on behind another process
         detail::sync(self, &m, cx);
         let boxes = self.s.boxes;

@@ -356,6 +356,33 @@ impl Render for Tip {
     }
 }
 
+/// A dialog or a dropdown lies over the window.
+struct Covered(bool);
+
+impl gpui::Global for Covered {}
+
+/// Say so before the window is drawn, see [`Tips::tip`].
+pub fn cover(on: bool, cx: &mut App) {
+    if covered(cx) != on {
+        cx.set_global(Covered(on));
+    }
+}
+
+fn covered(cx: &App) -> bool {
+    cx.try_global::<Covered>().is_some_and(|c| c.0)
+}
+
+pub trait Tips: StatefulInteractiveElement + Sized {
+    /// `.tooltip(…)` for everything a dialog can cover: GPUI keeps a tooltip up while the
+    /// pointer is within the bounds of its element, whatever lies over that. An element
+    /// without one loses the tooltip it shows or waits to show.
+    fn tip(self, cx: &App, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        if covered(cx) { self } else { self.tooltip(build) }
+    }
+}
+
+impl<E: StatefulInteractiveElement> Tips for E {}
+
 /// For `.tooltip(…)`: the name of an icon or a number.
 pub fn tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     let text = text.into();

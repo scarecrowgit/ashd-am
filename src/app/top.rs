@@ -3,7 +3,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, Hsla, div, prelude::*, px};
 
-use super::kit;
+use super::kit::{self, Tips};
 use super::{AmApp, Moment};
 use crate::format::{self, ClockFmt};
 use crate::keymap::{Action, Box_, Modal};
@@ -80,7 +80,7 @@ pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let parts = kit::seg(cx).children(parts(app, &t).into_iter().enumerate().map(|(i, p)| {
         let name = p.name;
         kit::part_button(("part", i), p.key, p.color, p.on, cx)
-            .tooltip(move |_, cx| kit::tooltip(name, cx))
+            .tip(cx, move |_, cx| kit::tooltip(name, cx))
             .on_click(act(Action::ToggleBox(p.part)))
     }));
 

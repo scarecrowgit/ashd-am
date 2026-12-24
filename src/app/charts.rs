@@ -13,7 +13,7 @@ use gpui::{
     prelude::*, px, relative,
 };
 
-use super::kit::{self, mono};
+use super::kit::{self, Tips, mono};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format::{self, ClockFmt};
@@ -354,7 +354,7 @@ fn label(r: &Row, w: f32, gap: f32, on: Option<bool>, cx: &mut Context<AmApp>) -
             .cursor_pointer()
             .when(on, |d| d.text_color(t.fg))
             .hover(move |s| s.text_color(t.strong))
-            .tooltip(|_, cx| kit::tooltip("Every core, or all together", cx))
+            .tip(cx, |_, cx| kit::tooltip("Every core, or all together", cx))
             .on_click(cx.listener(|app, _, window, cx| app.apply(Action::EveryCore, window, cx))),
         None => name,
     };
