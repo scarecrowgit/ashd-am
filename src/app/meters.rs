@@ -14,7 +14,7 @@ use crate::keymap::{Action, Modal};
 use crate::model::{BatStatus, IfaceInfo, PowerFrame};
 use crate::power;
 use crate::settings::CpuStyle;
-use crate::theme::{Theme, theme};
+use crate::theme::{Theme, ThemeName, theme};
 
 /// Rows in a column, and the height of one.
 const ROWS: usize = 6;
@@ -212,9 +212,15 @@ impl Row {
     fn draw(self, f: RowFmt, t: &Theme, cx: &Context<AmApp>) -> AnyElement {
         let lined = self.share.is_some() && !f.w.mid;
         let name = kit::clipped(self.name, t.fg_muted);
+        // Ash's face is wider
+        let room = f.name + if t.name == ThemeName::Ash { 4. } else { 0. };
         line_box()
             // a name without a line may use the room of the line
-            .child(if lined && f.name > 0. { name.flex_none().w(px(f.name)) } else { name.flex_1() })
+            .child(match (lined, f.name > 0.) {
+                (true, true) => name.flex_none().w(px(room)),
+                (true, false) => name.flex_none(),
+                _ => name.flex_1(),
+            })
             .when_some(self.share.filter(|_| lined), |d, s| d.child(bar(s, 2., f.color, cx).min_w(px(12.))))
             .when_some(self.more.filter(|_| f.w.wide), |d, x| d.child(value(x, t, cx).text_color(t.subtle).min_w(px(87.)).mr(px(10.)).flex().justify_end()))
             .child(value(self.value, t, cx).when(!f.w.mid, |d| d.min_w(px(f.value)).flex().justify_end()))
