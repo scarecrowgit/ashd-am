@@ -21,6 +21,7 @@ Test seams (read once at start; for development on a machine without a battery):
 | `ASHD_AM_DRM_ROOT` | `/sys/class/drm` | connectors `cardN-eDP-1/dpms` (`On` / `Off`) |
 | `ASHD_AM_CPU_ROOT` | `/sys/devices/system/cpu` | `online`, `cpuN/cache/index3/shared_cpu_list`, `cpuN/topology/thread_siblings_list`: a processor of several dies, for the loads, the history and the Cores tab |
 | `ASHD_AM_HWMON_ROOT` | `/sys/class/hwmon` | `hwmonN/{name,tempI_label,tempI_input}`: the processor's temperatures (`Tctl`, `Tccd1` …) |
+| `ASHD_AM_BOOTS` | `journalctl --list-boots --output=json` | a file with that output |
 
 ## Threads and data flow
 
@@ -87,6 +88,22 @@ is left out, a moment nobody measured (`meters::gone`) shows "—".
 - amdgpu's video engine comes from `gpu_metrics`. An integrated Intel GPU has no load in sysfs:
   its 3D, video and copy times are added up from the DRM fdinfo of the user's own processes.
 - Watts of the processor need the RAPL file.
+
+## History
+
+`app/charts.rs` draws the rows, the job lanes, the ticks and one layer over them all with the
+time cursor and the pointer handling; `AmApp::past_sentence` and `AmApp::gone` say what a past
+moment was like (`Blank::explain` for an empty list).
+
+- **Jobs.** An `Event` has an optional `end`: the last moment it was seen. While a job's root
+  process lives (or memory is short) the sampler moves the end with every 2 s frame, and writes
+  the event to `events.jsonl` again once a minute and when it is over; `merge_events` keeps the
+  latest end of each. Events from older stores have none and are short marks. An app started
+  again takes a job up only if the store knows it.
+- **Stretches without frames** (`History::blanks`, holes over 90 s): *off* between two boots of
+  the journal (read once, on its own thread), *asleep* from the suspend clock while the app
+  runs or from the power samples, everything else *not measured*: the app was closed, so
+  nothing is claimed about the machine. Holes up to 90 s hold the last value.
 
 ## Battery
 

@@ -508,18 +508,18 @@ pub fn events(frames: &[PowerFrame], t0: f64, t1: f64) -> Vec<Event> {
             } else {
                 format!("slept {}", format::dur(s.asleep))
             };
-            out.push(Event { t: b.t, kind: EventKind::Info, text });
+            out.push(Event { t: b.t, kind: EventKind::Info, text, end: None });
         }
         if !a.plugged() && b.plugged() {
-            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("charger plugged in · {lvl}%") });
+            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("charger plugged in · {lvl}%"), end: None });
         } else if a.plugged() && !b.plugged() {
-            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("unplugged · {lvl}%") });
+            out.push(Event { t: b.t, kind: EventKind::Info, text: format!("unplugged · {lvl}%"), end: None });
         }
         if b.discharging() {
             if a.level > 10.0 && b.level <= 10.0 {
-                out.push(Event { t: b.t, kind: EventKind::Err, text: format!("battery {lvl}%") });
+                out.push(Event { t: b.t, kind: EventKind::Err, text: format!("battery {lvl}%"), end: None });
             } else if a.level > 20.0 && b.level <= 20.0 {
-                out.push(Event { t: b.t, kind: EventKind::Warn, text: format!("battery {lvl}%") });
+                out.push(Event { t: b.t, kind: EventKind::Warn, text: format!("battery {lvl}%"), end: None });
             }
         }
     }

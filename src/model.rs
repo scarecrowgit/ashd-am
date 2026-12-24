@@ -463,6 +463,11 @@ pub struct Event {
     pub t: f64,
     pub kind: EventKind,
     pub text: String,
+    // history: how long it lasted
+    /// The last moment it was seen going on: moves with the clock while it does. `None` for a
+    /// mark at one moment and for everything written before events had an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
 }
 
 /// A mounted filesystem in the mem box.
