@@ -325,6 +325,8 @@ fn footer(app: &AmApp, r: &ProcRow, over: Option<String>, cx: &mut Context<AmApp
     let tagged = app.tags.contains(&owner);
     let following = app.follow == Some(r.pid);
     let stop = if app.tags.len() > 1 { format!("Stop {}…", app.tags.len()) } else { "Stop…".into() };
+    // "Stop 3…" and "Untag" leave no room for the word in 304 px
+    let nice = if mid && app.tags.len() > 1 { r.nice.to_string() } else { format!("nice {}", r.nice) };
     let btn = |id: &'static str, text: String| kit::button(id, text, false, cx).when(mid, |d| d.px(px(8.)));
     let step = |id: &'static str, icon, d: i32, what: &'static str| {
         kit::icon_button(id, icon, 16., false, cx)
@@ -350,7 +352,7 @@ fn footer(app: &AmApp, r: &ProcRow, over: Option<String>, cx: &mut Context<AmApp
                 .flex_none()
                 .items_center()
                 .child(step("nice-", "icons/minus.svg", -1, "Nicer to it, minus one"))
-                .child(num(format!("nice {}", r.nice), t.fg, cx).min_w(px(48.)).flex().justify_center())
+                .child(num(nice.clone(), t.fg, cx).min_w(px(if nice.len() < 4 { 24. } else { 48. })).flex().justify_center())
                 .child(step("nice+", "icons/plus.svg", 1, "Nicer to others, plus one")),
         )
 }
@@ -541,7 +543,7 @@ fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, over: bool, cx: &mut Context<A
             plain("Priority", if r.prio < 0 { "real time".into() } else { r.prio.to_string() }),
             plain("Written", all(r.wr_bytes)),
             plain("Started", when(r.start_t, m.t)),
-            plain("Waits", waits(r, known.is_none_or(|f| f.counts_waits))),
+            plain("Waits", waits(r, app.panel.facts.as_ref().is_some_and(|f| f.counts_waits))),
             plain("Age", format::span((m.t - r.start_t).max(0.0))),
             plain("Disk class", r.ioprio.map(|p| p.words()).unwrap_or_else(|| "—".into())),
             plain("Time", format::cputime(r.time_s)),
@@ -835,6 +837,8 @@ fn trace(app: &mut AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> A
             cx.notify();
         })),
     );
+    // 92 px, wider for a name like clock_nanosleep
+    let name_w = slowest.iter().map(|x| x.0.len() as f32 * 7.3).fold(92., f32::max).min(132.);
     let often = (!slowest.is_empty()).then(|| {
         div()
             .flex_none()
@@ -852,7 +856,7 @@ fn trace(app: &mut AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> A
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(num_cut(name, t.fg, cx).w(px(92.)).flex_none())
+                    .child(num_cut(name, t.fg, cx).w(px(name_w)).flex_none())
                     .child(div().flex_1().h(px(2.)).relative().bg(t.line_2).child(div().absolute().left_0().top_0().bottom_0().w(relative(f)).bg(lit)))
                     .child(num(format!("{:.0}%", f * 100.), t.fg, cx).w(px(44.)).flex_none().flex().justify_end())
             }))
@@ -1032,7 +1036,7 @@ fn disk(app: &AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> AnyEle
     });
     let knows_io = r.kind != Kind::Kernel && (can_know(m, r) || r.rd_bytes + r.wr_bytes > 0);
     let plain = |name, v: Option<String>| fact(name, num_cut(v.unwrap_or_else(|| "—".into()), t.fg, cx), &t);
-    let counted = app.panel.facts.as_ref().is_none_or(|f| f.counts_waits);
+    let counted = app.panel.facts.as_ref().is_some_and(|f| f.counts_waits);
     let grid = facts_grid(
         app,
         vec![

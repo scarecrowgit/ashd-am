@@ -28,8 +28,10 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   leaves a flat list of the matches (`F3` `/` `f`, `!pattern`, `n` for the next one), tags,
   follow, pause, one user, tables with their own columns (`Tab`): Main, and Disk with the
   read and write rates of every process
-- detail panel: cpu / memory over the range, state, parent, open files, environment,
-  `strace -p`, file locks, cpu affinity, i/o priority
+- panel of the chosen process: processor, memory, graphics and disk over the range, its facts,
+  systemd unit and what it started; open files, environment, system calls (`strace`, from a
+  button: calls a second and where the time goes), file locks and who waits for them, the
+  cores it may use (by die), its disk class
 - actions: nice (`F7` `F8`), signals (`F9` `k`); falls back to `pkexec` when the kernel says no
 
 History: totals every 2 s for 24 h and per-process samples (2 s for the last hour, 10 s for

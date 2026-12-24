@@ -19,6 +19,7 @@ Test seams (read once at start; for development on a machine without a battery):
 | `ASHD_AM_POWER_SUPPLY_ROOT` | `/sys/class/power_supply` | a directory of fake supplies with the same files (`type`, `status`, `capacity`, `energy_*` or `charge_*`, `power_now` or `current_now`, `voltage_now`, `cycle_count`, `online`) |
 | `ASHD_AM_RAPL` | `/run/ashd-power/rapl.json` | `{"t_ms":…,"package_w":…,"cores_w":…,"gpu_w":…,"psys_w":…\|null}`; stale after 15 s |
 | `ASHD_AM_DRM_ROOT` | `/sys/class/drm` | connectors `cardN-eDP-1/dpms` (`On` / `Off`) |
+| `ASHD_AM_CPU_ROOT` | `/sys/devices/system/cpu` | `online`, `cpuN/cache/index3/shared_cpu_list`, `cpuN/topology/thread_siblings_list`: the dies and cores of the Cores tab |
 
 ## Threads and data flow
 
@@ -100,10 +101,27 @@ lines, `kit::menu` places it under its button, a click anywhere else closes it.
 In a window up to 860 px the panel of the chosen process takes the list's place
 (`side_open`): a click on a row, Enter or a tab key opens it, Esc or its arrow closes it.
 
+## The panel of one process
+
+`app/detail.rs`; what it keeps between frames is `AmApp::panel` (`detail::Panel`), and
+`detail::sync` runs before every frame: it reads the unit (`/proc/<pid>/cgroup`) for the Info
+tab and ends a trace when another process is chosen. The other tabs show `AmApp::inspect`,
+read again every 2 s. What the kernel does not tell (disk traffic and graphics of other
+users' processes, waiting for the disk while `kernel.task_delayacct` is off) is a "—".
+
+A trace starts only from its button. `Strace` runs `strace -tt -T -f`; `TraceLog` counts the
+calls (rate over the last 3 s) and adds up what `-T` measured per call: the shares under the
+list are of the time spent inside calls, waiting included, over all threads. strace gets
+SIGINT when the trace stops and, through PR_SET_PDEATHSIG, when the app ends. One started
+through `pkexec` runs as root and cannot be signalled: the app closes its pipe, and it ends
+at the next line it writes.
+
 ## Known gaps
 
 - per-process network rates are not tracked (the NET column shows —)
 - per-core temperatures are not shown (k10temp only exposes Tctl / Tccd)
+- the Cores and Disk tabs and nice set a process's main thread, like `taskset`, `ionice` and
+  `renice` without their "all threads" options
 - open files, environment, locks, affinity and i/o priority are live data even when the
   cursor is in the past; per-process history does not include threads
 - per-process GPU % comes from DRM fdinfo, so only your own processes have it
