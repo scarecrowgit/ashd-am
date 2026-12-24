@@ -1,7 +1,7 @@
 //! The footer (keys, and what the app is doing or has just done) and what lies under every
 //! dialog: the scrim, the frame, the lit edge.
 
-use gpui::{AnyElement, Context, MouseButton, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px};
 
 use super::kit::{self, keycap};
 use super::{AmApp, Moment};
@@ -78,16 +78,20 @@ fn state_text(app: &AmApp, m: &Moment) -> String {
     }
 }
 
-/// Under an open dropdown: a press anywhere else closes it (and does nothing else).
-pub fn click_away(cx: &mut Context<AmApp>) -> impl IntoElement {
+/// What lies under an open dialog or dropdown, over all of the window: a press on it closes
+/// them and does nothing else. It takes the pointer (`occlude`), so that nothing under it is
+/// hovered, scrolled or pressed.
+fn shield(cx: &mut Context<AmApp>) -> Div {
     let close = |app: &mut AmApp, _: &gpui::MouseDownEvent, _: &mut gpui::Window, cx: &mut Context<AmApp>| {
         app.modal = None;
         cx.notify();
     };
-    gpui::deferred(
-        div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(close)).on_mouse_down(MouseButton::Right, cx.listener(close)),
-    )
-    .with_priority(1)
+    div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(close)).on_mouse_down(MouseButton::Right, cx.listener(close))
+}
+
+/// Under an open dropdown.
+pub fn click_away(cx: &mut Context<AmApp>) -> impl IntoElement {
+    gpui::deferred(shield(cx)).with_priority(1)
 }
 
 pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<AnyElement> {
@@ -106,13 +110,7 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
             .flex()
             .items_center()
             .justify_center()
-            .child(div().id("scrim").absolute().inset_0().bg(alpha(theme(cx).bg, 0.66)).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    app.modal = None;
-                    cx.notify();
-                }),
-            ))
+            .child(shield(cx).bg(alpha(theme(cx).bg, 0.66)))
             // the edge lies over the card's own border, which is painted after its children
             .child(div().relative().max_w(gpui::relative(0.98)).max_h(gpui::relative(0.98)).flex().child(body).child(kit::lit_edge(cx)))
             .into_any_element(),
