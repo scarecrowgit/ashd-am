@@ -412,7 +412,8 @@ fn plot(r: Row, idx: usize, frac: f32, t: &Theme) -> Div {
                     }
                     paint::lit_line(window, &b, &past, r.max, p, (r.color, bg), frac);
                 }
-                if let Some(v) = &mine {
+                // among the cores there is no scale for one process
+                if let Some(v) = mine.as_ref().filter(|_| r.cores.is_none()) {
                     paint::line(window, &b, v, r.max, p, white, 1.25);
                 }
             },
