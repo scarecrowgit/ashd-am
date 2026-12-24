@@ -387,6 +387,14 @@ pub fn stacked(parts: &[(f32, Hsla)], h: f32, cx: &App) -> Div {
     d
 }
 
+/// (dialogs) The card of a dialog without a header of its own. `overlays::modal` lays the
+/// scrim under it and the lit edge over it, and keeps it inside the window: what may not
+/// fit goes into a scrolling child.
+pub fn dialog_card(width: f32, cx: &App) -> Div {
+    let t = theme(cx);
+    div().w(px(width)).min_w_0().flex().flex_col().bg(t.surface).border_1().border_color(t.line_2).rounded(R_XL).overflow_hidden().occlude()
+}
+
 /// Small square swatch.
 pub fn swatch(c: Hsla, size: f32) -> Div {
     div().size(px(size)).flex_none().bg(c)

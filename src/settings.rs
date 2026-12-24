@@ -84,6 +84,8 @@ pub struct Display {
     pub detail: bool,
     pub freq: bool,
     pub temp: bool,
+    /// (dialogs) The processor's watts, where they are measured.
+    pub watts: bool,
     pub net_fixed: bool,
     pub mouse: bool,
 }
@@ -106,31 +108,34 @@ impl Default for Display {
             detail: false,
             freq: true,
             temp: true,
+            watts: true,
             net_fixed: false,
             mouse: true,
         }
     }
 }
 
-/// The checkboxes of "Display options": (field, label, key hint).
-pub const DISPLAY_OPTS: [(&str, &str, &str); 17] = [
-    ("tree", "Tree view", "T"),
-    ("shadow", "Shadow other users' processes", ""),
+/// The switches of Setup, "What it shows": (field, words, key). The `hide_…` fields are said
+/// the other way round, "Show …".
+pub const DISPLAY_OPTS: [(&str, &str, &str); 18] = [
+    ("tree", "Show the tree", "T"),
+    ("hide_threads", "Show threads", "H"),
+    ("hide_kernel", "Show kernel threads", "Shift+K"),
+    ("shadow", "Dim other people’s processes", ""),
     ("sum", "A parent counts its children", ""),
-    ("hide_kernel", "Hide kernel threads", "Shift+K"),
-    ("hide_threads", "Hide userland process threads", "H"),
-    ("thread_color", "Display threads in a different color", ""),
-    ("path", "Show program path", "P"),
-    ("basename", "Highlight program basename", ""),
-    ("large", "Highlight large numbers in memory counters", ""),
-    ("highlight", "Highlight new and old processes", ""),
-    ("from1", "Count CPUs from 1 instead of 0", ""),
-    ("irix", "Irix mode: CPU% relative to one core", ""),
-    ("detail", "Detailed CPU time (user / system / nice / irq)", ""),
-    ("freq", "Show CPU frequency", ""),
-    ("temp", "Show CPU temperature", ""),
-    ("net_fixed", "Fixed network scale (1 Gb/s) instead of auto", ""),
-    ("mouse", "Enable mouse control", ""),
+    ("path", "Show the full path", "P"),
+    ("basename", "Make the name stand out", ""),
+    ("large", "Make big numbers stand out", ""),
+    ("highlight", "Mark new and ended ones", ""),
+    ("thread_color", "Threads in grey", ""),
+    ("irix", "100% is one core", ""),
+    ("from1", "Count cores from 1", ""),
+    ("detail", "Split time by kind", ""),
+    ("freq", "Show the clock speed", ""),
+    ("temp", "Show temperatures", ""),
+    ("watts", "Show watts", ""),
+    ("net_fixed", "Fixed network scale, 1 Gb/s", ""),
+    ("mouse", "Use the mouse", ""),
 ];
 
 impl Display {
@@ -159,6 +164,7 @@ impl Display {
             "detail" => &self.detail,
             "freq" => &self.freq,
             "temp" => &self.temp,
+            "watts" => &self.watts,
             "net_fixed" => &self.net_fixed,
             "mouse" => &self.mouse,
             _ => return None,
@@ -181,6 +187,7 @@ impl Display {
             "detail" => &mut self.detail,
             "freq" => &mut self.freq,
             "temp" => &mut self.temp,
+            "watts" => &mut self.watts,
             "net_fixed" => &mut self.net_fixed,
             "mouse" => &mut self.mouse,
             _ => return None,
@@ -253,6 +260,10 @@ pub struct Settings {
     pub display: Display,
     pub boxes: Boxes,
     pub cpu_style: CpuStyle,
+    /// (dialogs) The processor row of the history shows every core.
+    pub every_core: bool,
+    /// (dialogs) A theme picked in Setup; `None` follows the shell.
+    pub theme: Option<String>,
     pub density: Density,
     pub screens: Vec<Screen>,
     pub screen: usize,
@@ -269,6 +280,8 @@ impl Default for Settings {
             display: Display::default(),
             boxes: Boxes::default(),
             cpu_style: CpuStyle::Graph,
+            every_core: false,
+            theme: None,
             density: Density::Normal,
             screens: default_screens(),
             screen: 0,
@@ -316,6 +329,11 @@ impl Settings {
     /// does not count: most machines have none.
     pub fn layout(&self) -> Option<usize> {
         LAYOUTS.iter().position(|(_, b)| Boxes { bat: self.boxes.bat, ..*b } == self.boxes)
+    }
+
+    /// (dialogs) The theme picked in Setup, if it still exists.
+    pub fn own_theme(&self) -> Option<crate::theme::ThemeName> {
+        self.theme.as_deref().and_then(crate::theme::ThemeName::from_label)
     }
 
     pub fn to_json(&self) -> String {
@@ -378,6 +396,24 @@ mod tests {
         let mut again: Settings = serde_json::from_str(&s.to_json()).unwrap();
         again.fix();
         assert_eq!(again.screens, s.screens);
+    }
+
+    #[test]
+    fn setup_choices_survive_a_restart() {
+        // a file from before they existed
+        let old: Settings = serde_json::from_str(r#"{"display": {"tree": false}}"#).unwrap();
+        assert!(old.display.watts && !old.display.sum && !old.display.shadow && !old.every_core);
+        assert_eq!((old.density, old.own_theme()), (Density::Normal, None));
+        let mut s = Settings { density: Density::Loose, every_core: true, theme: Some("ash".into()), ..Default::default() };
+        for (id, _, _) in DISPLAY_OPTS {
+            s.display.toggle(id);
+        }
+        let mut back: Settings = serde_json::from_str(&s.to_json()).unwrap();
+        back.fix();
+        assert_eq!(back, s);
+        assert_eq!(back.own_theme(), Some(crate::theme::ThemeName::Ash));
+        back.theme = Some("moss".into());
+        assert_eq!(back.own_theme(), None, "a theme that is gone: like the shell");
     }
 
     #[test]

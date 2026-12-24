@@ -41,6 +41,40 @@ pub fn kill(pid: u32, sig: i32) -> Outcome {
     }
 }
 
+/// (dialogs) When a process started: clock ticks since boot, and the same in seconds.
+pub fn started(pid: u32) -> Option<(u64, f64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ticks = crate::sys::procfs::parse_pid_stat(&stat)?.starttime;
+    // SAFETY: sysconf has no memory arguments.
+    let per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1);
+    Some((ticks, ticks as f64 / per_sec as f64))
+}
+
+/// (dialogs) [`kill`] for one certain process: the pid and the start time from [`started`].
+/// If the pid is free or belongs to a newer process, nothing is sent (`Gone`). The pidfd is
+/// taken before the check and used after it, so the pid cannot change hands in between.
+pub fn kill_exact(pid: u32, start: u64, sig: i32) -> Outcome {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pidfd_open has no memory arguments.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) } as i32;
+    let no_pidfd = fd < 0 && errno() != libc::ESRCH;
+    // SAFETY: a non-negative result is a new descriptor that nobody else owns.
+    let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    if (fd.is_none() && !no_pidfd) || started(pid).is_none_or(|s| s.0 != start) {
+        return Outcome::Gone;
+    }
+    let Some(fd) = fd else { return kill(pid, sig) };
+    // SAFETY: the descriptor is open; a null siginfo means "like kill".
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) } == 0 {
+        return Outcome::Done;
+    }
+    match errno() {
+        libc::EPERM => Outcome::Denied(vec!["kill".into(), format!("-{}", signal_name(sig)), pid.to_string()]),
+        libc::ESRCH => Outcome::Gone,
+        e => Outcome::Failed(std::io::Error::from_raw_os_error(e).to_string()),
+    }
+}
+
 pub fn renice(pid: u32, nice: i32) -> Outcome {
     // SAFETY: setpriority has no memory arguments.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) } == 0 {

@@ -201,6 +201,13 @@ pub enum Action {
     ModalPick,
     SigDigit(u8),
     SetupTab(i32),
+    // (dialogs) signal: the plain words up and down, "Also what it started"
+    SigPlain(i32),
+    SigDeep,
+    // (dialogs) setup: the arrows, a column up or down, press what they are on
+    SetupMove(i32, i32),
+    SetupShift(i32),
+    SetupPress,
 }
 
 pub fn action(mode: Mode, p: Press) -> Option<Action> {
@@ -221,17 +228,18 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
         Mode::Modal(m) => {
             match p.key {
                 Key::Escape | Key::F(10) => return Some(A::Close),
-                Key::F(1) | Key::Char('q') if m == Modal::Help => return Some(A::Close),
+                Key::F(1) | Key::Char('q' | '?') if m == Modal::Help => return Some(A::Close),
                 Key::F(2) if m == Modal::Setup => return Some(A::Close),
                 Key::Char('b' | 'B' | 'q') if m == Modal::Battery => return Some(A::Close),
                 _ => {}
             }
             match m {
                 Modal::Kill => match p.key {
-                    Key::Down => Some(A::ModalMove(1)),
-                    Key::Up => Some(A::ModalMove(-1)),
-                    Key::Right => Some(A::ModalMove(16)),
-                    Key::Left => Some(A::ModalMove(-16)),
+                    Key::Down => Some(A::SigPlain(1)),
+                    Key::Up => Some(A::SigPlain(-1)),
+                    Key::Right => Some(A::ModalMove(1)),
+                    Key::Left => Some(A::ModalMove(-1)),
+                    Key::Char(' ') => Some(A::SigDeep),
                     Key::Char(c) if c.is_ascii_digit() => Some(A::SigDigit(c as u8 - b'0')),
                     Key::Enter => Some(A::ModalPick),
                     _ => None,
@@ -243,8 +251,14 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     _ => None,
                 },
                 Modal::Setup => match p.key {
-                    Key::Right | Key::Tab => Some(A::SetupTab(1)),
-                    Key::Left => Some(A::SetupTab(-1)),
+                    Key::Tab => Some(A::SetupTab(if p.shift { -1 } else { 1 })),
+                    Key::Down if p.shift => Some(A::SetupShift(1)),
+                    Key::Up if p.shift => Some(A::SetupShift(-1)),
+                    Key::Right => Some(A::SetupMove(1, 0)),
+                    Key::Left => Some(A::SetupMove(-1, 0)),
+                    Key::Down => Some(A::SetupMove(0, 1)),
+                    Key::Up => Some(A::SetupMove(0, -1)),
+                    Key::Enter | Key::Char(' ') => Some(A::SetupPress),
                     _ => None,
                 },
                 Modal::Help | Modal::Battery => None,
@@ -350,64 +364,114 @@ pub fn sig_after_digit(buf: &str, d: u8) -> (String, Option<i32>) {
     (b, sig)
 }
 
-/// Shown in the help dialog only on a machine with a battery.
-pub const HELP_BATTERY: (&str, &[(&str, &str)]) = ("Battery", &[("b", "battery usage: screen time, sleep drain, health"), ("6", "battery meter and charts")]);
+/// A line of the keys sheet: a capital is the plain key, shifted ones say "Shift+".
+pub struct HelpKey {
+    pub what: &'static str,
+    pub keys: &'static str,
+    /// Only on a machine with a battery.
+    pub battery: bool,
+}
 
-/// The help dialog: (section, [(keys, what)]).
-pub const HELP: &[(&str, &[(&str, &str)])] = &[
+const fn k(what: &'static str, keys: &'static str) -> HelpKey {
+    HelpKey { what, keys, battery: false }
+}
+
+const fn kb(what: &'static str, keys: &'static str) -> HelpKey {
+    HelpKey { what, keys, battery: true }
+}
+
+/// The keys sheet, two groups to a column.
+pub const HELP: &[(&str, &[HelpKey])] = &[
     (
-        "Navigation",
+        "Move",
         &[
-            ("↑ ↓ PgUp PgDn Home End", "select process"),
-            ("← →  ⇧← ⇧→", "move time cursor (×10)"),
-            ("{ }", "wider / narrower range"),
-            ("Esc", "clear the search"),
-            ("Tab ⇧Tab", "next / previous screen"),
+            k("Choose a process", "↑ ↓"),
+            k("Page by page", "PgUp PgDn"),
+            k("First, last", "Home End"),
+            k("Step in time", "← →"),
+            k("Ten steps", "Shift+← →"),
+            k("Longer, shorter range", "{ }"),
+            k("Next set of columns", "Tab"),
         ],
     ),
     (
-        "Views",
+        "Parts",
         &[
-            ("F5 t", "tree / list"),
-            ("+ − *", "expand / collapse / all"),
-            ("h", "userland threads"),
-            ("⇧K", "kernel threads"),
-            ("p", "program path"),
-            ("u", "only one user"),
-            ("1–5", "toggle boxes"),
-            ("n ⇧N", "next network interface"),
+            k("Processor", "1"),
+            k("Memory", "2"),
+            k("Network", "3"),
+            k("Graphics", "4"),
+            k("Disks", "5"),
+            k("History", "6"),
+            kb("Battery", "7"),
+            k("Another layout", "Ctrl+1..4"),
+            k("Every core over time", "G"),
+            k("Another interface", "N"),
         ],
     ),
     (
-        "Sorting",
-        &[("F6 < > , .", "pick sort column"), ("⇧P ⇧M ⇧T", "cpu / memory / time"), ("i r", "invert order"), ("click header", "sort, click again inverts")],
+        "Table",
+        &[
+            k("Tree or list", "T"),
+            k("Fold, unfold", "− +"),
+            k("Fold everything", "*"),
+            k("Threads", "H"),
+            k("Kernel threads", "Shift+K"),
+            k("Full path", "P"),
+            k("One user", "U"),
+        ],
     ),
-    ("Find", &[("F3 / F4 \\ f", "search: shows only matching processes"), ("n", "next match"), ("!regex", "search by pattern"), ("Esc", "clear the search")]),
+    (
+        "Order",
+        &[
+            k("Choose a column", "F6"),
+            k("Column left, right", "< >"),
+            k("Processor", "Shift+P"),
+            k("Memory", "Shift+M"),
+            k("Time", "Shift+T"),
+            k("Turn it over", "I"),
+        ],
+    ),
+    (
+        "Find",
+        &[
+            k("Find", "/"),
+            k("Next one", "N"),
+            k("By pattern", "!"),
+            k("Clear", "Esc"),
+        ],
+    ),
     (
         "Act",
         &[
-            ("F9 k", "send signal"),
-            ("F7 ]  F8 [", "nice − / nice +"),
-            ("Space", "tag and move down"),
-            ("c", "tag with children"),
-            ("⇧U", "untag all"),
-            ("⇧F", "follow process"),
-            ("Z z", "pause updates"),
+            k("Send a signal", "F9"),
+            k("Less nice, nicer", "F7 F8"),
+            k("Tag, move down", "Space"),
+            k("Tag with children", "C"),
+            k("Untag all", "Shift+U"),
+            k("Follow", "Shift+F"),
+            k("Pause", "Z"),
         ],
     ),
     (
-        "Inspect",
+        "One process",
         &[
-            ("Enter w", "info"),
-            ("l", "open files (lsof)"),
-            ("e", "environment"),
-            ("s", "trace syscalls (strace)"),
-            ("x", "file locks"),
-            ("a", "cpu affinity"),
-            ("⇧I", "i/o priority"),
-            ("F2 S o", "setup"),
-            ("F1 ?", "these keys"),
-            ("F10 q", "quit"),
+            k("Info", "Enter"),
+            k("Open files", "L"),
+            k("Environment", "E"),
+            k("System calls", "S"),
+            k("File locks", "X"),
+            k("Cores", "A"),
+            k("Disk class", "Shift+I"),
+        ],
+    ),
+    (
+        "The rest",
+        &[
+            k("Setup", "F2"),
+            kb("Battery", "B"),
+            k("These keys", "F1"),
+            k("Quit", "Q"),
         ],
     ),
 ];
@@ -479,11 +543,54 @@ mod tests {
         assert_eq!(action(p, key("escape", None, false)), Some(Action::PromptCancel));
         let k = Mode::Modal(Modal::Kill);
         assert_eq!(action(k, key("9", Some("9"), false)), Some(Action::SigDigit(9)));
-        assert_eq!(action(k, key("right", None, false)), Some(Action::ModalMove(16)));
+        assert_eq!(action(k, key("right", None, false)), Some(Action::ModalMove(1)));
+        assert_eq!(action(k, key("down", None, false)), Some(Action::SigPlain(1)));
+        assert_eq!(action(k, key("space", Some(" "), false)), Some(Action::SigDeep));
+        assert_eq!(action(k, key("escape", None, false)), Some(Action::Close));
         assert_eq!(action(k, key("enter", None, false)), Some(Action::ModalPick));
         assert_eq!(action(Mode::Modal(Modal::Help), key("q", Some("q"), false)), Some(Action::Close));
         assert_eq!(action(Mode::Modal(Modal::Setup), key("f2", None, false)), Some(Action::Close));
         assert_eq!(action(Mode::Modal(Modal::Setup), key("tab", None, false)), Some(Action::SetupTab(1)));
+        assert_eq!(action(Mode::Modal(Modal::Setup), key("tab", None, true)), Some(Action::SetupTab(-1)));
+        assert_eq!(action(Mode::Modal(Modal::Setup), key("up", None, true)), Some(Action::SetupShift(-1)));
+        assert_eq!(action(Mode::Modal(Modal::Setup), key("space", Some(" "), false)), Some(Action::SetupPress));
+        assert_eq!(action(Mode::Modal(Modal::Help), key("/", Some("?"), true)), Some(Action::Close));
+    }
+
+    /// (dialogs) Keys on the sheet that another part of the redesign binds. For the
+    /// integrator: empty this once they are bound.
+    const NOT_YET: &[&str] = &["7", "Ctrl+1..4", "G"];
+
+    #[test]
+    fn every_key_on_the_sheet_does_something() {
+        let press = |k: &str| {
+            let (shift, k) = match k.strip_prefix("Shift+") {
+                Some(k) => (true, k),
+                None => (false, k),
+            };
+            let name = match k {
+                "↑" => "up",
+                "↓" => "down",
+                "←" => "left",
+                "→" => "right",
+                "PgUp" => "pageup",
+                "PgDn" => "pagedown",
+                "Esc" => "escape",
+                "−" => "-",
+                k => k,
+            };
+            let name = name.to_lowercase();
+            key(&name, (name.chars().count() == 1).then(|| if shift { name.to_uppercase() } else { name.clone() }).as_deref(), shift)
+        };
+        for (group, rows) in HELP {
+            for r in rows.iter().filter(|r| !NOT_YET.contains(&r.keys)) {
+                // "!" starts a pattern in the search line
+                let mode = if r.keys == "!" { Mode::Find } else { Mode::Main };
+                for k in r.keys.split(' ') {
+                    assert!(action(mode, press(k)).is_some(), "{group}, {}: {k} does nothing", r.what);
+                }
+            }
+        }
     }
 
     #[test]
