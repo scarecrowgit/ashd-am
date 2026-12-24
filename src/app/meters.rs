@@ -547,7 +547,7 @@ fn net(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &mut Context<AmApp>) -
         .cursor_pointer()
         .text_color(color_now)
         .hover(move |s| s.text_color(strong))
-        .child(div().min_w_0().overflow_hidden().child(ifc.name.clone()))
+        .child(kit::clipped_plain(ifc.name.clone()))
         .child(kit::icon("icons/chevron_down.svg", 12., if open { t.strong } else { t.subtle }).group_hover("iface", move |s| s.text_color(strong)))
         .on_click(cx.listener(|app, _, window, cx| app.apply(Action::IfaceMenu, window, cx)));
     let link = if ifc.up { ifc.link.clone() } else { "off".into() };

@@ -70,9 +70,18 @@ pub fn clipped(text: impl Into<SharedString>, color: Hsla) -> Div {
     fitted(vec![text.into()], color)
 }
 
+/// [`clipped`] in the colour of the box around it, hovered or not.
+pub fn clipped_plain(text: impl Into<SharedString>) -> Div {
+    fit(vec![text.into()], None)
+}
+
 /// [`clipped`] with a choice: the first of `texts` (the longest one first) that fits, else the
 /// last one cut.
 pub fn fitted(texts: Vec<SharedString>, color: Hsla) -> Div {
+    fit(texts, Some(color))
+}
+
+fn fit(texts: Vec<SharedString>, color: Option<Hsla>) -> Div {
     let texts: Vec<SharedString> = texts.into_iter().map(single).collect();
     let text = texts.first().cloned().unwrap_or_default();
     div().relative().min_w_0().overflow_hidden().whitespace_nowrap().child(div().text_color(gpui::transparent_black()).child(text)).child(
@@ -82,6 +91,7 @@ pub fn fitted(texts: Vec<SharedString>, color: Hsla) -> Div {
                 let style = window.text_style();
                 let size = style.font_size.to_pixels(window.rem_size());
                 let height = style.line_height.to_pixels(size.into(), window.rem_size());
+                let color = color.unwrap_or(style.color);
                 let shape = |s: SharedString, window: &Window| {
                     let run = TextRun { color, ..style.to_run(s.len()) };
                     window.text_system().shape_line(s, size, &[run], None)
