@@ -411,6 +411,7 @@ mod tests {
             iowait: 0.,
             gpu: 0.,
             ioprio: None,
+            unit: None,
         }
     }
 

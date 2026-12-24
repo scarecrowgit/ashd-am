@@ -409,6 +409,10 @@ fn row(app: &AmApp, m: &Moment, j: usize, cols: &[ColId], row_h: f32, c: &Ctx, c
                 Tone::Plain => t.fg,
                 Tone::Hot => t.strong,
             };
+            // words may be longer than their column
+            if !d.right {
+                return cell.child(kit::clipped(text, color).font_family(t.font_mono.clone()).text_size(px(12.)));
+            }
             cell.child(mono(text, 12., cx).flex_none().text_color(color).when(tone == Tone::Hot, |d| d.font_weight(FontWeight::MEDIUM)))
         }))
         .on_click(cx.listener(move |app, ev: &ClickEvent, window, cx| {
@@ -534,6 +538,7 @@ fn value(app: &AmApp, m: &Moment, r: &ProcRow, v: &VisRow, col: ColId, c: &Ctx) 
         ColId::IoRead => some(all(r.rd_bytes)),
         ColId::IoWrite => some(all(r.wr_bytes)),
         ColId::IoWait => some(format!("{:.1}", r.iowait)),
+        ColId::Unit => (r.unit.as_ref().map(|u| u.to_string()).unwrap_or_else(|| "—".into()), Quiet),
         ColId::Graph | ColId::Cmd => (String::new(), Quiet),
     }
 }

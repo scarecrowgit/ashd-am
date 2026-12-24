@@ -58,7 +58,7 @@ Pure (unit-tested, no display):
 | `settings.rs` | Setup state (`$XDG_CONFIG_HOME/ashd-am/settings.json`), ranges, layouts, row density; `version` + `fix()` migrate older files |
 | `theme.rs` | palettes from the embedded `assets/tokens.json`; state-file path |
 
-System access: `sys/process.rs` (all processes / threads), `sys/system.rs` (sensors,
+System access: `sys/process.rs` (all processes / threads; the unit of each is read once and kept, for the UNIT column), `sys/system.rs` (sensors,
 mounts, interfaces, amdgpu sysfs, machine facts, `PowerSources`: the system battery and mains
 found by `type`, the internal panel by connector name, the RAPL file), `sys/inspect.rs` (detail panel reads),
 `sys/act.rs` (kill, renice, affinity, ioprio, pkexec, strace), `sampler.rs` (the thread,

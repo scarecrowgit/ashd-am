@@ -89,6 +89,8 @@ pub struct ProcRow {
     /// GPU engine busy %, from DRM fdinfo (own processes only).
     pub gpu: f32,
     pub ioprio: Option<IoPrio>,
+    /// The systemd unit it runs in.
+    pub unit: Option<Arc<str>>,
 }
 
 impl ProcRow {

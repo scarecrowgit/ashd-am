@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::inspect;
 use super::procfs::{self, PidStat};
 use crate::model::Kind;
 
@@ -31,7 +33,13 @@ pub struct RawProc {
     pub rd: u64,
     pub wr: u64,
     pub blkio: u64,
+    /// The systemd unit, a thread's is that of its process.
+    pub unit: Option<Arc<str>>,
 }
+
+/// The kernel moves a new process into its unit a moment after the start: until it is this
+/// old (s) the unit is read again.
+const SETTLED: f64 = 5.0;
 
 pub struct ProcReader {
     pub clk_tck: f64,
@@ -39,6 +47,8 @@ pub struct ProcReader {
     boot_t: f64,
     /// (pid, starttime) → (comm, cmdline).
     cmd_cache: HashMap<(u32, u64), (Arc<str>, Arc<str>)>,
+    /// (pid, starttime) → its unit, read once.
+    unit_cache: HashMap<(u32, u64), Option<Arc<str>>>,
 }
 
 pub fn clk_tck() -> f64 {
@@ -69,7 +79,7 @@ impl Default for ProcReader {
 
 impl ProcReader {
     pub fn new() -> Self {
-        ProcReader { clk_tck: clk_tck(), page_kb: page_kb(), boot_t: boot_time(), cmd_cache: HashMap::new() }
+        ProcReader { clk_tck: clk_tck(), page_kb: page_kb(), boot_t: boot_time(), cmd_cache: HashMap::new(), unit_cache: HashMap::new() }
     }
 
     /// All processes; with `threads`, also every userland thread (kind Thread, ppid = tgid).
@@ -77,12 +87,15 @@ impl ProcReader {
         let mut out = Vec::with_capacity(512);
         let mut seen: HashSet<(u32, u64)> = HashSet::new();
         let Ok(dir) = fs::read_dir("/proc") else { return out };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         for ent in dir.flatten() {
             let name = ent.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
             let base = format!("/proc/{pid}");
-            let Some(p) = self.read_one(&base, pid, None) else { continue };
+            let Some(mut p) = self.read_one(&base, pid, None) else { continue };
             seen.insert((p.pid, p.starttime));
+            p.unit = self.unit(&p, now);
+            let unit = p.unit.clone();
             let (is_user, nthreads) = (p.kind == Kind::Proc, p.threads);
             out.push(p);
             if threads
@@ -96,13 +109,29 @@ impl ProcReader {
                         continue;
                     }
                     if let Some(th) = self.read_one(&format!("{base}/task/{tid}"), tid, Some(pid)) {
-                        out.push(th);
+                        out.push(RawProc { unit: unit.clone(), ..th });
                     }
                 }
             }
         }
         self.cmd_cache.retain(|k, _| seen.contains(k));
+        self.unit_cache.retain(|k, _| seen.contains(k));
         out
+    }
+
+    fn unit(&mut self, p: &RawProc, now: f64) -> Option<Arc<str>> {
+        if p.kind == Kind::Kernel {
+            return None;
+        }
+        let key = (p.pid, p.starttime);
+        if let Some(u) = self.unit_cache.get(&key) {
+            return u.clone();
+        }
+        let u: Option<Arc<str>> = inspect::unit(p.pid).map(Arc::from);
+        if now - p.start_t >= SETTLED {
+            self.unit_cache.insert(key, u.clone());
+        }
+        u
     }
 
     fn read_one(&mut self, base: &str, pid: u32, thread_of: Option<u32>) -> Option<RawProc> {
@@ -168,6 +197,7 @@ impl ProcReader {
             rd,
             wr,
             blkio: st.blkio_ticks,
+            unit: None,
         })
     }
 }

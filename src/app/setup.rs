@@ -144,6 +144,7 @@ fn about(c: ColId) -> &'static str {
         ColId::Wr => "writes now",
         ColId::IoRead | ColId::IoWrite => "since its start",
         ColId::IoWait => "waits for the disk",
+        ColId::Unit => "service, container",
         ColId::Cmd => "",
     }
 }

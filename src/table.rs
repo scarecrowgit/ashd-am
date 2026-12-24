@@ -315,6 +315,7 @@ mod tests {
             iowait: 0.0,
             gpu: 0.0,
             ioprio: None,
+            unit: None,
         }
     }
 

@@ -458,6 +458,7 @@ impl Sampler {
                 iowait: (iow as f32).min(100.0),
                 gpu: (gpu as f32).min(100.0),
                 ioprio: if live && p.kind != Kind::Kernel { inspect::ioprio(p.pid, p.nice) } else { None },
+                unit: p.unit.clone(),
             });
         }
         out

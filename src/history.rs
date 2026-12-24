@@ -260,6 +260,7 @@ pub struct ProcMeta {
     pub alive: bool,
     pub virt_kb: u64,
     pub shr_kb: u64,
+    pub unit: Option<Arc<str>>,
 }
 
 impl ProcMeta {
@@ -289,6 +290,7 @@ impl ProcMeta {
             alive: true,
             virt_kb: r.virt_kb,
             shr_kb: r.shr_kb,
+            unit: r.unit.clone(),
         }
     }
 
@@ -321,6 +323,7 @@ impl ProcMeta {
             iowait: e.iowait as f32 / 10.0,
             gpu: e.gpu as f32 / 10.0,
             ioprio: None,
+            unit: self.unit.clone(),
         }
     }
 }
@@ -704,6 +707,9 @@ impl History {
             m.virt_kb = r.virt_kb;
             m.shr_kb = r.shr_kb;
             m.ppid = r.ppid;
+            if m.unit != r.unit {
+                m.unit = r.unit.clone();
+            }
         }
         if coarse {
             self.coarse.push(t, &ents);
@@ -1115,6 +1121,7 @@ mod tests {
             iowait: 0.0,
             gpu: 0.0,
             ioprio: None,
+            unit: None,
         }
     }
 

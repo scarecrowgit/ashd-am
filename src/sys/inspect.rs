@@ -67,9 +67,13 @@ pub struct Facts {
 pub fn facts(pid: u32) -> Facts {
     Facts {
         pid,
-        unit: fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|s| unit_of(&s)),
+        unit: unit(pid),
         counts_waits: fs::read_to_string("/proc/sys/kernel/task_delayacct").is_ok_and(|s| s.trim() == "1"),
     }
+}
+
+pub fn unit(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|s| unit_of(&s))
 }
 
 /// `/proc/<pid>/cgroup` → the innermost service or scope of its path.

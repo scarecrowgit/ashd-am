@@ -39,6 +39,8 @@ pub enum ColId {
     IoWrite,
     #[serde(rename = "iowait")]
     IoWait,
+    /// The systemd unit.
+    Unit,
     Cmd,
 }
 
@@ -50,7 +52,7 @@ pub struct ColDef {
 }
 
 impl ColId {
-    pub const ALL: [ColId; 25] = [
+    pub const ALL: [ColId; 26] = [
         ColId::Pid,
         ColId::Ppid,
         ColId::User,
@@ -75,6 +77,7 @@ impl ColId {
         ColId::IoRead,
         ColId::IoWrite,
         ColId::IoWait,
+        ColId::Unit,
         ColId::Cmd,
     ];
 
@@ -105,6 +108,7 @@ impl ColId {
             ColId::IoRead => ("READ ALL", 66., true),
             ColId::IoWrite => ("WRITE ALL", 66., true),
             ColId::IoWait => ("WAIT%", 44., true),
+            ColId::Unit => ("UNIT", 150., false),
             ColId::Cmd => ("COMMAND", 0., false),
         };
         ColDef { header, width, right }
@@ -129,6 +133,7 @@ impl ColId {
             ColId::IoRead => "Read in all",
             ColId::IoWrite => "Written in all",
             ColId::IoWait => "Waiting for the disk",
+            ColId::Unit => "Unit",
             c => ORDERS.iter().find(|o| o.0 == c).map_or("", |o| o.1),
         }
     }
@@ -174,6 +179,8 @@ pub fn compare(a: &ProcRow, b: &ProcRow, col: ColId) -> Ordering {
         ColId::IoRead => num(a.rd_bytes as f64, b.rd_bytes as f64),
         ColId::IoWrite => num(a.wr_bytes as f64, b.wr_bytes as f64),
         ColId::IoWait => num(a.iowait as f64, b.iowait as f64),
+        // those in none come last
+        ColId::Unit => (a.unit.is_none(), &a.unit).cmp(&(b.unit.is_none(), &b.unit)),
         ColId::Cmd => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     };
     o.then(a.pid.cmp(&b.pid))
@@ -232,13 +239,14 @@ const DROP_AT: [(f32, &[ColId]); 4] = [
 ];
 
 /// The least important columns first: what still goes when the name has no room left.
-const DROP_ORDER: [ColId; 24] = [
+const DROP_ORDER: [ColId; 25] = [
     ColId::Start,
     ColId::Thr,
     ColId::Pri,
     ColId::Shr,
     ColId::Ppid,
     ColId::Net,
+    ColId::Unit,
     ColId::Virt,
     ColId::Ni,
     ColId::Iop,
@@ -326,8 +334,16 @@ mod tests {
 
     #[test]
     fn serde_names_are_stable() {
-        let s = serde_json::to_string(&[IoRate, IoRead, IoWrite, IoWait, Pid, S, Rd, Wr]).unwrap();
-        assert_eq!(s, r#"["iorate","ior","iow","iowait","pid","s","rd","wr"]"#);
+        let s = serde_json::to_string(&[IoRate, IoRead, IoWrite, IoWait, Pid, S, Rd, Wr, Unit]).unwrap();
+        assert_eq!(s, r#"["iorate","ior","iow","iowait","pid","s","rd","wr","unit"]"#);
+    }
+
+    #[test]
+    fn units_in_order_the_kernel_last() {
+        let row = |pid, unit: Option<&str>| ProcRow { pid, unit: unit.map(Into::into), ..Default::default() };
+        let mut v = [row(1, None), row(2, Some("sshd.service")), row(3, Some("niri.service"))];
+        v.sort_by(|a, b| compare(a, b, Unit));
+        assert_eq!(v.map(|r| r.pid), [3, 2, 1]);
     }
 
     #[test]
