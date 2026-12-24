@@ -1,57 +1,23 @@
-//! Bottom line (F-key bar or the search/filter prompt), the toast, and the dialogs:
-//! signal, setup, keys, user, sort.
+//! The footer (keys, and what the app is doing or has just done) and the dialogs: signal,
+//! setup, keys.
 
 use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px};
 
 use super::kit::{self, check, keycap, label, mono, sans};
 use super::{AmApp, Moment};
 use crate::columns::{self, ColId};
-use crate::keymap::{Action, HELP, HELP_BATTERY, Modal, PromptKind};
+use crate::keymap::{Action, HELP, HELP_BATTERY, Modal};
 use crate::settings::{CpuStyle, DISPLAY_OPTS, INTERVALS, LAYOUTS};
 use crate::sys::act::{SIGNALS, signal_name};
 use crate::theme::{ThemeName, alpha, palette, theme};
 
 pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    if let Some(kind) = app.prompt {
-        let (lab, text) = match kind {
-            PromptKind::Filter => ("Search:", app.filter.clone()),
-            PromptKind::Search => ("Search:", app.search.clone()),
-        };
-        let found = kind == PromptKind::Filter || app.search.is_empty() || crate::table::find(&m.rows, &m.vis, 0, &app.search).is_some();
-        let hint = match kind {
-            PromptKind::Filter => "shows only matching processes · ! for regex · Enter keep · Esc clear",
-            PromptKind::Search if found => "F3 next · Enter done · Esc cancel",
-            PromptKind::Search => "not found · Esc cancel",
-        };
-        return div()
-            .h(px(30.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(14.))
-            .border_t_1()
-            .border_color(t.accent)
-            .bg(if found { t.surface_2 } else { alpha(t.err, 0.16) })
-            .child(mono(lab, 12., cx).font_weight(FontWeight::MEDIUM).text_color(t.accent))
-            .child(div().flex().items_center().child(mono(text, 12., cx)).child(div().w(px(7.)).h(px(13.)).ml(px(1.)).bg(t.fg)))
-            .child(kit::spacer())
-            .child(mono(hint, 10.5, cx).text_color(t.fg_muted))
-            .child(
-                div()
-                    .id("prompt-done")
-                    .cursor_pointer()
-                    .child(sans("done", 11., cx).text_color(t.fg_muted))
-                    .on_click(cx.listener(|app, _, w, cx| app.apply(Action::PromptDone, w, cx))),
-            )
-            .into_any_element();
-    }
     // (key, name, action, dropped when there is little room)
     let mut keys: Vec<(&str, &str, Action, bool)> = vec![
         ("F1", "Keys", Action::Help, false),
         ("F2", "Setup", Action::Setup, false),
-        ("F3", "Find", Action::Filter, false),
+        ("F3", "Find", Action::Find, false),
         ("F5", if app.s.display.tree { "List" } else { "Tree" }, Action::ToggleTree, true),
         ("F6", "Order", Action::SortMenu, true),
         ("F7", "Nice −", Action::Nice(-1), true),
@@ -172,10 +138,8 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
         Modal::Setup => setup(app, cx),
         Modal::Help => help(app.has_battery(), cx),
         Modal::Battery => super::battery::view(app, m, cx),
-        Modal::User => user(app, m, cx),
-        Modal::Sort => sort(app, cx),
         // dropdowns are drawn by the bar their button is in
-        Modal::Layout => return None,
+        Modal::User | Modal::Sort | Modal::Layout => return None,
     };
     Some(
         div()
@@ -255,66 +219,6 @@ fn kill(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         )
         .child(kit::button("cancel", "Cancel", false, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx))));
     dialog("Send signal", "↑↓←→ or type the number · Enter send · Esc", 640., cx).child(div().flex().min_h_0().child(cols).child(side))
-}
-
-fn list_item(id: (&'static str, usize), text: String, right: String, cursor: bool, active: bool, cx: &Context<AmApp>) -> Stateful<Div> {
-    let t = theme(cx);
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .border_1()
-        .border_color(if cursor { t.accent } else { gpui::transparent_black() })
-        .when(active, |d| d.bg(t.surface_2))
-        .font_family(t.font_mono.clone())
-        .text_size(px(12.))
-        .cursor_pointer()
-        .child(div().flex_1().child(text))
-        .child(div().text_color(t.fg_muted).child(right))
-}
-
-fn user(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
-    let list = app.user_list(m);
-    let items: Vec<_> = list
-        .into_iter()
-        .enumerate()
-        .map(|(i, (uid, name, n))| {
-            list_item(("user", i), name, n.to_string(), i == app.mi, uid == app.user, cx).on_click(cx.listener(move |app, _, _, cx| {
-                app.user = uid;
-                app.modal = None;
-                cx.notify();
-            }))
-        })
-        .collect();
-    dialog("Show processes of", "↑↓ Enter · Esc", 320., cx)
-        .child(div().id("users").p(px(6.)).flex().flex_col().max_h(px(420.)).overflow_y_scroll().children(items))
-}
-
-fn sort(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
-    let cols: Vec<ColId> = app.s.cols().to_vec();
-    let items: Vec<_> = cols
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let on = app.s.sort == c;
-            list_item(
-                ("sort", i),
-                c.def().header.to_string(),
-                if on { if app.s.invert { "▲" } else { "▼" }.into() } else { String::new() },
-                i == app.mi,
-                on,
-                cx,
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.s.sort = c;
-                app.modal = None;
-                app.screens_changed(cx);
-            }))
-        })
-        .collect();
-    dialog("Sort by", "↑↓ Enter · Esc", 320., cx).child(div().p(px(6.)).flex().flex_col().children(items))
 }
 
 fn help(battery: bool, cx: &mut Context<AmApp>) -> Div {
@@ -542,7 +446,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(label("screens", cx).mb(px(4.)))
+        .child(label("tables", cx).mb(px(4.)))
         .children(app.s.screens.iter().enumerate().map(|(i, s)| {
             let on = i == se;
             div()
@@ -577,7 +481,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                 .font_family(t.font_sans.clone())
                 .text_size(px(11.5))
                 .cursor_pointer()
-                .child("+ new screen")
+                .child("New table")
                 .on_click(cx.listener(|app, _, _, cx| {
                     let n = app.s.screens.len() + 1;
                     app.s.screens.push(columns::new_screen(n));
@@ -592,11 +496,11 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(t.err)
+                .text_color(t.fg_muted)
                 .font_family(t.font_sans.clone())
                 .text_size(px(11.5))
                 .cursor_pointer()
-                .child("remove screen")
+                .child("Remove this one")
                 .on_click(cx.listener(move |app, _, _, cx| {
                     if app.s.screens.len() > 1 {
                         app.s.screens.remove(se);
@@ -609,21 +513,18 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
     let ec = app.s.screens[se].cols.clone();
     let mut all: Vec<ColId> = ec.clone();
     all.extend(ColId::ALL.iter().filter(|c| !ec.contains(c)));
+    // the name is always there and always first
+    all.retain(|c| *c != ColId::Cmd);
     let mut grid = div().flex_1().flex().flex_wrap().content_start();
     for (k, c) in all.into_iter().enumerate() {
         let on = ec.contains(&c);
         let i = ec.iter().position(|x| *x == c).unwrap_or(0);
-        let movable = on && c != ColId::Cmd;
         let toggle = cx.listener(move |app: &mut AmApp, _: &gpui::ClickEvent, _, cx| {
-            if c == ColId::Cmd {
-                return;
-            }
             let l = &mut app.s.screens[se].cols;
             if let Some(p) = l.iter().position(|x| *x == c) {
                 l.remove(p);
             } else {
-                let at = l.len().saturating_sub(1);
-                l.insert(at, c);
+                l.push(c);
             }
             app.screens_changed(cx);
         });
@@ -631,7 +532,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
             move |app: &mut AmApp, _: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut Context<AmApp>| {
                 let l = &mut app.s.screens[se].cols;
                 let j = i as isize + d;
-                if j >= 0 && (j as usize) < l.len().saturating_sub(1) {
+                if j >= 1 && (j as usize) < l.len() {
                     l.swap(i, j as usize);
                     app.screens_changed(cx);
                 }
@@ -660,7 +561,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                         .child(c.def().header)
                         .on_click(toggle),
                 )
-                .when(movable, |d| {
+                .when(on, |d| {
                     d.child(div().id(("up", k)).w(px(18.)).text_color(t.fg_muted).cursor_pointer().child("↑").on_click(cx.listener(mv(-1))))
                         .child(div().id(("dn", k)).w(px(18.)).text_color(t.fg_muted).cursor_pointer().child("↓").on_click(cx.listener(mv(1))))
                 }),

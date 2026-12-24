@@ -34,16 +34,28 @@ pub fn rate(x: f64) -> String {
     }
 }
 
-/// htop's TIME+: `1h02:03` above an hour, else `m:ss.cc`.
+/// Processor time: `1:12:40`.
 pub fn cputime(sec: f64) -> String {
-    let sec = sec.max(0.0);
-    if sec >= 3600.0 {
-        let s = sec as u64;
-        format!("{}h{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-    } else {
-        let s = sec as u64;
-        format!("{}:{:02}.{:02}", s / 60, s % 60, ((sec * 100.0) as u64) % 100)
+    let s = sec.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// A load figure for a narrow column: one decimal, none from 100 on.
+pub fn percent(x: f32) -> String {
+    if x >= 99.95 { format!("{x:.0}") } else { format!("{x:.1}") }
+}
+
+/// Thousands apart: `2 146`.
+pub fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
     }
+    out
 }
 
 /// Uptime like `9d 02:00` (or `02:00` under a day).
@@ -152,10 +164,10 @@ pub fn day_date(t: f64) -> String {
 }
 
 /// START column / "started" in the detail panel: the clock when `t` is on the same local
-/// day as `reference`, else the date.
+/// day as `reference`, else the date (`23 Nov`).
 pub fn start(t: f64, reference: f64) -> String {
     let (a, b) = (local(t), local(reference));
-    if (a.year, a.month, a.day) == (b.year, b.month, b.day) { clock_of(a, ClockFmt::Hm) } else { date(t) }
+    if (a.year, a.month, a.day) == (b.year, b.month, b.day) { clock_of(a, ClockFmt::Hm) } else { format!("{} {}", a.day, MONTHS[a.month as usize % 12]) }
 }
 
 /// "0-2,6-8" → [0, 1, 2, 6, 7, 8]. Garbage parts are skipped.
@@ -295,8 +307,10 @@ mod tests {
 
     #[test]
     fn cputime_formats() {
-        assert_eq!(cputime(65.5), "1:05.50");
-        assert_eq!(cputime(3723.0), "1h02:03");
+        assert_eq!(cputime(65.5), "0:01:05");
+        assert_eq!(cputime(4360.0), "1:12:40");
+        assert_eq!((percent(0.04), percent(64.13), percent(111.1)), ("0.0".into(), "64.1".into(), "111".into()));
+        assert_eq!((group(7), group(521), group(2146), group(1234567)), ("7".into(), "521".into(), "2 146".into(), "1 234 567".into()));
     }
 
     #[test]

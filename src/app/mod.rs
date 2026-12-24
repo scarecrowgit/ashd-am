@@ -20,9 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*};
 
-use crate::columns::{self, ColId};
+use crate::columns::{self, ColId, ORDERS};
 use crate::history::{History, ProcSeries, SysSeries, Window as TimeWindow};
-use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode, PromptKind};
+use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode};
 use crate::model::{Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
 use crate::power::{self, PowerSeries};
 use crate::sampler::{self, Cmd};
@@ -91,9 +91,10 @@ pub struct AmApp {
     pub collapsed: HashSet<u32>,
     pub follow: Option<u32>,
     pub user: Option<u32>,
+    /// The search: narrows the list while it is not empty.
     pub filter: String,
-    pub search: String,
-    pub prompt: Option<PromptKind>,
+    /// Typing into it.
+    pub finding: bool,
     pub modal: Option<Modal>,
     pub mi: usize,
     pub sig: i32,
@@ -202,8 +203,7 @@ impl AmApp {
             follow: None,
             user: None,
             filter: String::new(),
-            search: String::new(),
-            prompt: None,
+            finding: false,
             modal: None,
             mi: 0,
             sig: 15,
@@ -252,6 +252,7 @@ impl AmApp {
                 if r.kind != Kind::Thread && !alive.contains(&(r.pid, r.key)) {
                     let mut d = r.clone();
                     d.cpu = 0.0;
+                    (d.gpu, d.io_rate, d.rd_rate, d.wr_rate) = (0.0, 0.0, 0.0, 0.0);
                     d.state = 'X';
                     self.dying.push((Instant::now(), d));
                 }
@@ -326,8 +327,8 @@ impl AmApp {
     pub fn mode(&self) -> Mode {
         if let Some(m) = self.modal {
             Mode::Modal(m)
-        } else if let Some(p) = self.prompt {
-            Mode::Prompt(p)
+        } else if self.finding {
+            Mode::Find
         } else {
             Mode::Main
         }
@@ -424,6 +425,7 @@ impl AmApp {
 
         let opts = table::Opts {
             tree: self.s.display.tree,
+            sum: self.s.display.sum,
             hide_kernel: self.s.display.hide_kernel,
             hide_threads: self.s.display.hide_threads,
             user: self.user,
@@ -586,17 +588,20 @@ impl AmApp {
                 self.open_modal(Modal::Setup);
                 self.setup_tab = 3;
             }
-            // Search narrows the table to the matching processes (like a GUI search box),
-            // the same as the filter; `n` / NextMatch still walks matches of `search`.
-            Action::Search => self.prompt = Some(PromptKind::Filter),
-            Action::Filter => self.prompt = Some(PromptKind::Filter),
-            Action::NextMatch => {
-                if let Some(j) = table::find(&m.rows, &m.vis, si as usize + 1, &self.search) {
-                    self.move_sel(m, j as isize);
+            Action::Find => {
+                self.finding = true;
+                self.side_open = false;
+            }
+            Action::Next => {
+                if self.filter.is_empty() {
+                    self.iface = self.iface.wrapping_add(1);
+                } else if !m.vis.is_empty() {
+                    self.move_sel(m, (si + 1) % m.vis.len() as isize);
                 }
             }
             Action::SortMenu => {
-                self.mi = cols.iter().position(|c| *c == self.s.sort).unwrap_or(0);
+                self.side_open = false;
+                self.mi = ORDERS.iter().position(|o| o.0 == self.s.sort).unwrap_or(0);
                 self.open_modal(Modal::Sort);
             }
             Action::Battery => {
@@ -605,7 +610,8 @@ impl AmApp {
                 }
             }
             Action::UserMenu => {
-                self.mi = 0;
+                self.side_open = false;
+                self.mi = self.user_list(m).iter().position(|u| u.0 == self.user).unwrap_or(0);
                 self.open_modal(Modal::User);
             }
             Action::LayoutMenu => {
@@ -624,7 +630,12 @@ impl AmApp {
                 let _ = self.cmd.send(Cmd::Threads(!self.s.display.hide_threads));
             }
             Action::ToggleKernel => self.toggle_display("hide_kernel", cx),
-            Action::TogglePath => self.toggle_display("path", cx),
+            Action::TogglePath => {
+                self.toggle_display("path", cx);
+                if !procs::has_room_for_path(self.table_w.get()) {
+                    self.toast(format!("Paths {}, they show in a wider list", if self.s.display.path { "on" } else { "off" }));
+                }
+            }
             Action::SortPrev | Action::SortNext => {
                 let i = cols.iter().position(|c| *c == self.s.sort).unwrap_or(0) as isize;
                 let j = if a == Action::SortPrev { i - 1 } else { i + 1 };
@@ -669,7 +680,6 @@ impl AmApp {
                 }
                 self.save_settings(cx);
             }
-            Action::IfacePrev => self.iface = self.iface.wrapping_sub(1),
             Action::IfaceNext => self.iface = self.iface.wrapping_add(1),
             Action::NextScreen | Action::PrevScreen => {
                 let n = self.s.screens.len();
@@ -679,7 +689,6 @@ impl AmApp {
             Action::ClearFilter if self.widths.narrow && self.side_open => self.side_open = false,
             Action::ClearFilter => {
                 self.filter.clear();
-                self.search.clear();
                 self.hover = None;
             }
             Action::Tab(tab) => self.set_tab(tab, m, cx),
@@ -705,37 +714,24 @@ impl AmApp {
                 self.follow = if self.follow.is_some() { None } else { m.sel_row().map(|r| r.pid) };
             }
             Action::PromptChar(c) => {
-                if self.prompt == Some(PromptKind::Filter) {
-                    self.filter.push(c);
-                } else {
-                    self.search.push(c);
-                    if let Some(j) = table::find(&m.rows, &m.vis, si as usize, &self.search) {
-                        self.move_sel(m, j as isize);
-                    }
-                }
+                self.filter.push(c);
+                self.scroll_top = 0;
             }
             Action::PromptBack => {
-                if self.prompt == Some(PromptKind::Filter) {
-                    self.filter.pop();
-                } else {
-                    self.search.pop();
-                }
+                self.filter.pop();
             }
-            Action::PromptDone => self.prompt = None,
+            Action::PromptDone => self.finding = false,
             Action::PromptCancel => {
-                if self.prompt == Some(PromptKind::Filter) {
-                    self.filter.clear();
-                } else {
-                    self.search.clear();
-                }
-                self.prompt = None;
+                self.filter.clear();
+                self.finding = false;
+                self.reveal = true;
             }
             Action::Close => self.modal = None,
             Action::ModalMove(d) => match self.modal {
                 Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
                 Some(Modal::User) => self.mi = (self.mi as i32 + d).clamp(0, self.user_list(m).len() as i32 - 1).max(0) as usize,
                 Some(Modal::Layout) => self.mi = (self.mi as i32 + d).clamp(0, LAYOUTS.len() as i32 - 1) as usize,
-                Some(Modal::Sort) => self.mi = (self.mi as i32 + d).clamp(0, cols.len() as i32 - 1) as usize,
+                Some(Modal::Sort) => self.mi = (self.mi as i32 + d).clamp(0, ORDERS.len() as i32) as usize,
                 _ => {}
             },
             Action::ModalPick => match self.modal {
@@ -750,7 +746,11 @@ impl AmApp {
                     self.set_layout(self.mi, cx);
                 }
                 Some(Modal::Sort) => {
-                    self.s.sort = cols[self.mi.min(cols.len() - 1)];
+                    // under the columns: "Turn it over"
+                    match ORDERS.get(self.mi) {
+                        Some(o) => (self.s.sort, self.s.invert) = (o.0, false),
+                        None => self.s.invert = !self.s.invert,
+                    }
                     self.modal = None;
                     self.save_settings(cx);
                 }
@@ -769,7 +769,7 @@ impl AmApp {
     }
 
     fn open_modal(&mut self, m: Modal) {
-        self.prompt = None;
+        self.finding = false;
         self.modal = Some(m);
     }
 
@@ -837,7 +837,7 @@ impl AmApp {
         cx.notify();
     }
 
-    /// (uid or None for all, label, count) for the user dialog.
+    /// (uid or None for all, label, count) for the user dropdown.
     pub fn user_list(&self, m: &Moment) -> Vec<(Option<u32>, String, usize)> {
         let mut by: HashMap<u32, (String, usize)> = HashMap::new();
         for r in m.rows.iter().filter(|r| r.kind != Kind::Thread) {
@@ -847,7 +847,7 @@ impl AmApp {
         let mut v: Vec<(Option<u32>, String, usize)> = by.into_iter().map(|(u, (n, c))| (Some(u), n, c)).collect();
         v.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
         let total = m.rows.iter().filter(|r| r.kind != Kind::Thread).count();
-        v.insert(0, (None, "all users".into(), total));
+        v.insert(0, (None, "Everyone".into(), total));
         v
     }
 
@@ -1004,6 +1004,8 @@ impl Render for AmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
         self.widths = kit::Widths::of(f32::from(window.viewport_size().width));
+        // only a narrow window shows the panel instead of the list
+        self.side_open &= self.widths.narrow;
         let m = self.moment();
         // detail data follows the selection
         if let Some(r) = m.sel_row() {

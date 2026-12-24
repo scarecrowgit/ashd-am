@@ -36,6 +36,14 @@ impl IoPrio {
             _ => format!("B{}", self.level),
         }
     }
+    /// `best 4`, `real 0`, `idle`.
+    pub fn words(&self) -> String {
+        match self.class {
+            1 => format!("real {}", self.level),
+            3 => "idle".into(),
+            _ => format!("best {}", self.level),
+        }
+    }
     /// The effective level of class 0 ("none"): (nice + 20) / 5, like the kernel.
     pub fn from_raw(raw: i32, nice: i32) -> Self {
         let class = ((raw >> 13) & 0x7) as u8;
@@ -72,6 +80,9 @@ pub struct ProcRow {
     pub wr_bytes: u64,
     /// Disk read + write, MB/s.
     pub io_rate: f32,
+    /// Its two halves.
+    pub rd_rate: f32,
+    pub wr_rate: f32,
     /// % of time blocked on I/O (delay accounting; 0 when the kernel does not count it).
     pub iowait: f32,
     /// GPU engine busy %, from DRM fdinfo (own processes only).

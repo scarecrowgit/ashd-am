@@ -6,7 +6,7 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
 
 - meters: cpu per core (bar / text / graph, usr·sys·nice·irq split, frequency, Tctl, load,
   uptime, tasks), memory (used / shared / buffers / cache / available, swap, filesystems with
-  r/w), network per interface (`b` / `N`, peaks, totals), amdgpu (util, VRAM, power, sclk, fan,
+  r/w), network per interface (`n`, peaks, totals), amdgpu (util, VRAM, power, sclk, fan,
   from sysfs), and on a laptop the battery (level, draw from the battery or charge rate, time
   left or to full at the 5-minute average, the CPU package's share from RAPL when the
   `ashd-power` helper writes it; it takes the gpu box's place when there is no amdgpu)
@@ -15,7 +15,7 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   laptop also battery level and power (draw / charge rate, time on the charger tinted, suspends
   and unrecorded stretches bridged by a dashed line, never an invented draw) and lane marks
   for charger plugged in / unplugged, 20 % and 10 %, and each suspend with its drain
-- battery view (`B`): usage today, yesterday, each of the last 7 days, since unplugged and
+- battery view (`b`): usage today, yesterday, each of the last 7 days, since unplugged and
   since the last full charge — screen on, awake with the screen off, asleep, on battery, on
   the charger, Wh and % spent, average draw with the screen on, drain while asleep, Wh charged
   and plug-ins — then each suspend, the last discharges, where the draw goes (RAPL) and the
@@ -23,9 +23,11 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
 - **time cursor**: hover a chart to preview a moment, click to pin it, `←` `→` (`⇧` ×10) to
   step, `{` `}` for the range (5 min, 1 h, 24 h, 7 days). The table, meters and detail panel
   all show that moment
-- process table: tree or list, folding, threads, kernel threads, every htop sort key, search
-  that narrows the table to the matches (`F3` `/` `F4` `\` `f`, `!regex`), tags, follow, pause, one user, screens with
-  their own columns (`Tab`)
+- process list: tree or list, folding (a folded branch shows the sum of what is inside),
+  threads (`h`), kernel threads (`K`), any order (`F6`, `i` turns it over), a search that
+  leaves a flat list of the matches (`F3` `/` `f`, `!pattern`, `n` for the next one), tags,
+  follow, pause, one user, tables with their own columns (`Tab`): Main, and Disk with the
+  read and write rates of every process
 - detail panel: cpu / memory over the range, state, parent, open files, environment,
   `strace -p`, file locks, cpu affinity, i/o priority
 - actions: nice (`F7` `F8`), signals (`F9` `k`); falls back to `pkexec` when the kernel says no

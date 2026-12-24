@@ -1,4 +1,4 @@
-//! Process table columns and screens (htop's "Screens & columns").
+//! Process table columns and the tables (screens) made of them.
 
 use std::cmp::Ordering;
 
@@ -29,6 +29,10 @@ pub enum ColId {
     Iop,
     #[serde(rename = "iorate")]
     IoRate,
+    /// Read now, MB/s.
+    Rd,
+    /// Written now, MB/s.
+    Wr,
     #[serde(rename = "ior")]
     IoRead,
     #[serde(rename = "iow")]
@@ -40,13 +44,13 @@ pub enum ColId {
 
 pub struct ColDef {
     pub header: &'static str,
-    /// px; 0 = takes the rest (Command)
+    /// px; 0 = takes the rest (the name)
     pub width: f32,
     pub right: bool,
 }
 
 impl ColId {
-    pub const ALL: [ColId; 23] = [
+    pub const ALL: [ColId; 25] = [
         ColId::Pid,
         ColId::Ppid,
         ColId::User,
@@ -66,6 +70,8 @@ impl ColId {
         ColId::Net,
         ColId::Iop,
         ColId::IoRate,
+        ColId::Rd,
+        ColId::Wr,
         ColId::IoRead,
         ColId::IoWrite,
         ColId::IoWait,
@@ -74,33 +80,55 @@ impl ColId {
 
     pub fn def(self) -> ColDef {
         let (header, width, right) = match self {
-            ColId::Pid => ("PID", 62., true),
-            ColId::Ppid => ("PPID", 58., true),
-            ColId::User => ("USER", 92., false),
-            ColId::Pri => ("PRI", 36., true),
-            ColId::Ni => ("NI", 34., true),
-            ColId::Virt => ("VIRT", 58., true),
-            ColId::Res => ("RES", 58., true),
-            ColId::Shr => ("SHR", 54., true),
-            ColId::S => ("S", 18., false),
-            ColId::Cpu => ("CPU%", 52., true),
-            ColId::Graph => ("CPU ·", 110., false),
-            ColId::Mem => ("MEM%", 48., true),
-            ColId::Time => ("TIME+", 78., true),
-            ColId::Start => ("START", 54., true),
-            ColId::Thr => ("THR", 40., true),
-            ColId::Gpu => ("GPU%", 50., true),
-            ColId::Net => ("NET MB/s", 70., true),
-            ColId::Iop => ("IO", 34., false),
-            ColId::IoRate => ("DISK R/W", 82., true),
-            ColId::IoRead => ("DISK READ", 84., true),
-            ColId::IoWrite => ("DISK WRITE", 88., true),
-            ColId::IoWait => ("IOWAIT%", 64., true),
-            ColId::Cmd => ("Command", 0., false),
+            ColId::Pid => ("PID", 44., true),
+            ColId::Ppid => ("PPID", 44., true),
+            ColId::User => ("USER", 74., false),
+            ColId::Pri => ("PRI", 28., true),
+            ColId::Ni => ("NI", 24., true),
+            ColId::Virt => ("VIRT", 42., true),
+            ColId::Res => ("RES", 38., true),
+            ColId::Shr => ("SHR", 38., true),
+            ColId::S => ("S", 8., true),
+            ColId::Cpu => ("CPU%", 44., true),
+            // the header says the range instead
+            ColId::Graph => ("CURVE", 84., false),
+            ColId::Mem => ("MEM%", 34., true),
+            ColId::Time => ("TIME", 60., true),
+            ColId::Start => ("START", 44., true),
+            ColId::Thr => ("THR", 28., true),
+            ColId::Gpu => ("GPU%", 36., true),
+            ColId::Net => ("NET", 40., true),
+            ColId::Iop => ("CLASS", 54., true),
+            ColId::IoRate => ("DISK", 40., true),
+            ColId::Rd => ("READ", 46., true),
+            ColId::Wr => ("WRITE", 46., true),
+            ColId::IoRead => ("READ ALL", 66., true),
+            ColId::IoWrite => ("WRITE ALL", 66., true),
+            ColId::IoWait => ("WAIT%", 44., true),
+            ColId::Cmd => ("COMMAND", 0., false),
         };
         ColDef { header, width, right }
     }
+
+    /// Its name in words, for the order button.
+    pub fn word(self) -> &'static str {
+        ORDERS.iter().find(|(c, _, _)| *c == self).map(|(_, w, _)| *w).unwrap_or(self.def().header)
+    }
 }
+
+/// The order menu: column, name, key.
+pub const ORDERS: [(ColId, &str, &str); 10] = [
+    (ColId::Cpu, "Processor", "P"),
+    (ColId::Mem, "Memory", "M"),
+    (ColId::Time, "Time", "T"),
+    (ColId::Gpu, "Graphics", ""),
+    (ColId::IoRate, "Disk", ""),
+    (ColId::Pid, "PID", ""),
+    (ColId::User, "User", ""),
+    (ColId::Start, "Started", ""),
+    (ColId::Thr, "Threads", ""),
+    (ColId::Cmd, "Name", ""),
+];
 
 /// Order of two rows by a column (before inversion); ties by pid.
 pub fn compare(a: &ProcRow, b: &ProcRow, col: ColId) -> Ordering {
@@ -123,10 +151,12 @@ pub fn compare(a: &ProcRow, b: &ProcRow, col: ColId) -> Ordering {
         ColId::Net => Ordering::Equal,
         ColId::Iop => a.ioprio.map(|p| p.short()).cmp(&b.ioprio.map(|p| p.short())),
         ColId::IoRate => num(a.io_rate as f64, b.io_rate as f64),
+        ColId::Rd => num(a.rd_rate as f64, b.rd_rate as f64),
+        ColId::Wr => num(a.wr_rate as f64, b.wr_rate as f64),
         ColId::IoRead => num(a.rd_bytes as f64, b.rd_bytes as f64),
         ColId::IoWrite => num(a.wr_bytes as f64, b.wr_bytes as f64),
         ColId::IoWait => num(a.iowait as f64, b.iowait as f64),
-        ColId::Cmd => a.cmd.to_lowercase().cmp(&b.cmd.to_lowercase()),
+        ColId::Cmd => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
     };
     o.then(a.pid.cmp(&b.pid))
 }
@@ -140,66 +170,98 @@ pub struct Screen {
 pub fn default_screens() -> Vec<Screen> {
     use ColId::*;
     vec![
-        Screen { name: "Main".into(), cols: vec![Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd] },
-        Screen { name: "I/O".into(), cols: vec![Pid, User, Iop, IoRate, IoRead, IoWrite, IoWait, Cmd] },
+        Screen { name: "Main".into(), cols: vec![Cmd, Pid, User, Pri, Ni, Thr, Virt, Res, Shr, S, Cpu, Graph, Mem, Gpu, IoRate, Time, Start] },
+        Screen { name: "Disk".into(), cols: vec![Cmd, Pid, User, Iop, Rd, Wr, Graph, IoRead, IoWrite, IoWait] },
     ]
 }
 
-/// The template for "+ new screen".
-pub fn new_screen(n: usize) -> Screen {
+/// Settings from before the name came first: a table the user never changed becomes today's
+/// table, a changed one keeps its columns.
+pub fn migrate_screens(screens: &mut [Screen]) {
     use ColId::*;
-    Screen { name: format!("Screen {n}"), cols: vec![Pid, User, Cpu, Mem, Gpu, Net, Cmd] }
+    let old: [(&str, &[ColId]); 2] =
+        [("Main", &[Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd]), ("I/O", &[Pid, User, Iop, IoRate, IoRead, IoWrite, IoWait, Cmd])];
+    for (sc, new) in old.iter().zip(default_screens()) {
+        if let Some(s) = screens.iter_mut().find(|s| s.name == sc.0 && s.cols == sc.1) {
+            *s = new;
+        }
+    }
 }
 
-/// Keep Command last and present; drop duplicates.
+/// The template for a new table.
+pub fn new_screen(n: usize) -> Screen {
+    use ColId::*;
+    Screen { name: format!("Table {n}"), cols: vec![Cmd, Pid, User, Cpu, Mem, Gpu] }
+}
+
+/// Keep the name first and present; drop duplicates.
 pub fn normalize(cols: &mut Vec<ColId>) {
     let mut seen = std::collections::HashSet::new();
     cols.retain(|c| *c != ColId::Cmd && seen.insert(*c));
-    cols.push(ColId::Cmd);
+    cols.insert(0, ColId::Cmd);
 }
 
-/// The least important columns first: what [`fit`] drops when the table is too narrow.
-const DROP_ORDER: [ColId; 22] = [
-    ColId::Pri,
-    ColId::Ni,
-    ColId::Ppid,
-    ColId::Shr,
-    ColId::Virt,
-    ColId::Thr,
+/// Table padding left + right, and the gap between columns.
+pub const PAD: f32 = 20.;
+pub const GAP: f32 = 12.;
+
+/// What a crowded table does without, by its width.
+const DROP_AT: [(f32, &[ColId]); 4] = [
+    (1180., &[ColId::Start, ColId::Thr, ColId::Pri, ColId::Shr, ColId::Gpu, ColId::IoRate]),
+    (780., &[ColId::Virt, ColId::Ni, ColId::User, ColId::IoRead, ColId::IoWrite]),
+    (600., &[ColId::Graph, ColId::S]),
+    (440., &[ColId::Pid, ColId::Time]),
+];
+
+/// The least important columns first: what still goes when the name has no room left.
+const DROP_ORDER: [ColId; 24] = [
     ColId::Start,
+    ColId::Thr,
+    ColId::Pri,
+    ColId::Shr,
+    ColId::Ppid,
+    ColId::Net,
+    ColId::Virt,
+    ColId::Ni,
     ColId::Iop,
     ColId::IoWait,
     ColId::IoRead,
     ColId::IoWrite,
-    ColId::Net,
+    ColId::User,
     ColId::Gpu,
     ColId::Graph,
-    ColId::Time,
     ColId::S,
+    ColId::Time,
     ColId::IoRate,
-    ColId::User,
+    ColId::Wr,
+    ColId::Rd,
+    ColId::Pid,
     ColId::Res,
     ColId::Mem,
     ColId::Cpu,
-    ColId::Pid,
 ];
 
-/// Room the Command column keeps when the table is narrow.
-pub const CMD_MIN: f32 = 160.;
+/// Room the name always keeps.
+pub const NAME_MIN: f32 = 120.;
 
-/// The columns of `cols` that fit `avail` px of row (the row's own padding, `per_col` px of
-/// gap per column and `CMD_MIN` for Command included), dropping the least important ones
-/// first. `avail <= 0` (not measured yet) keeps them all.
-pub fn fit(cols: &[ColId], avail: f32, fixed: f32, per_col: f32) -> Vec<ColId> {
+/// What is left for the name in a table `avail` px wide.
+fn name_room(cols: &[ColId], avail: f32) -> f32 {
+    avail - 2. * PAD - cols.iter().filter(|c| **c != ColId::Cmd).map(|c| c.def().width + GAP).sum::<f32>()
+}
+
+/// The columns of `cols` for a table `avail` px wide. While the name keeps a comfortable
+/// share all of them stay; a crowded table loses groups of columns at fixed widths, and then
+/// one at a time until the name has [`NAME_MIN`]. `avail <= 0` (not measured yet) keeps all.
+pub fn fit(cols: &[ColId], avail: f32) -> Vec<ColId> {
     let mut out = cols.to_vec();
-    if avail <= 0. {
+    if avail <= 0. || name_room(&out, avail) >= (avail * 0.275).min(250.) {
         return out;
     }
-    let need = |v: &[ColId]| {
-        fixed + v.iter().map(|c| { let w = c.def().width; (if w > 0. { w } else { CMD_MIN }) + per_col }).sum::<f32>()
-    };
+    for (_, drop) in DROP_AT.iter().filter(|(w, _)| avail <= *w) {
+        out.retain(|c| !drop.contains(c));
+    }
     for drop in DROP_ORDER {
-        if need(&out) <= avail {
+        if name_room(&out, avail) >= NAME_MIN {
             break;
         }
         out.retain(|c| *c != drop);
@@ -209,34 +271,56 @@ pub fn fit(cols: &[ColId], avail: f32, fixed: f32, per_col: f32) -> Vec<ColId> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use ColId::*;
 
     #[test]
     fn narrow_tables_drop_the_least_important_columns_first() {
-        use ColId::*;
-        let main = vec![Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd];
-        assert_eq!(fit(&main, 0., 24., 10.), main, "not measured: all");
-        assert_eq!(fit(&main, 5000., 24., 10.), main, "wide: all");
-        // ~ the table beside an open detail panel: PRI NI SHR VIRT go, Command keeps its room
-        let v = fit(&main, 600., 24., 10.);
-        assert!(v.contains(&Cmd) && v.contains(&Cpu) && v.contains(&Pid));
-        assert!(!v.contains(&Pri) && !v.contains(&Ni));
-        let w: f32 = 24. + v.iter().map(|c| if *c == Cmd { CMD_MIN } else { c.def().width } + 10.).sum::<f32>();
-        assert!(w <= 600.);
-        // never drops Command
-        assert_eq!(fit(&main, 10., 24., 10.), vec![Cmd]);
+        let [main, disk] = [0, 1].map(|i| default_screens()[i].cols.clone());
+        assert_eq!(fit(&main, 0.), main, "not measured: all");
+        assert_eq!(fit(&main, 1444.), main, "wide: all");
+        // beside the panel at 1232, 914 and 606 px of window
+        assert_eq!(fit(&main, 871.), [Cmd, Pid, User, Ni, Virt, Res, S, Cpu, Graph, Mem, Time]);
+        assert_eq!(fit(&main, 610.), [Cmd, Pid, Res, S, Cpu, Graph, Mem, Time]);
+        assert_eq!(fit(&main, 606.), [Cmd, Pid, Res, S, Cpu, Graph, Mem, Time]);
+        assert_eq!(fit(&main, 590.), [Cmd, Pid, Res, Cpu, Mem, Time]);
+        assert_eq!(fit(&main, 430.), [Cmd, Res, Cpu, Mem]);
+        assert_eq!(fit(&disk, 871.), disk);
+        assert_eq!(fit(&disk, 610.), [Cmd, Pid, Iop, Rd, Wr, Graph, IoWait]);
+        // a small table of the user's own keeps what fits
+        let own = vec![Cmd, Pid, Cpu, Gpu, Start];
+        assert_eq!(fit(&own, 600.), own);
+        assert_eq!(fit(&main, 10.), [Cmd], "never the name");
+        // every column can go
+        let mut all = ColId::ALL.to_vec();
+        normalize(&mut all);
+        assert_eq!(fit(&all, 10.), [Cmd]);
     }
-    use super::*;
 
     #[test]
-    fn serde_names_match_mock_ids() {
-        let s = serde_json::to_string(&[ColId::IoRate, ColId::IoRead, ColId::IoWrite, ColId::IoWait, ColId::Pid, ColId::S]).unwrap();
-        assert_eq!(s, r#"["iorate","ior","iow","iowait","pid","s"]"#);
+    fn serde_names_are_stable() {
+        let s = serde_json::to_string(&[IoRate, IoRead, IoWrite, IoWait, Pid, S, Rd, Wr]).unwrap();
+        assert_eq!(s, r#"["iorate","ior","iow","iowait","pid","s","rd","wr"]"#);
     }
 
     #[test]
-    fn normalize_keeps_cmd_last() {
-        let mut v = vec![ColId::Cmd, ColId::Pid, ColId::Pid, ColId::Cpu];
+    fn normalize_keeps_the_name_first() {
+        let mut v = vec![Pid, Pid, Cpu, Cmd];
         normalize(&mut v);
-        assert_eq!(v, vec![ColId::Pid, ColId::Cpu, ColId::Cmd]);
+        assert_eq!(v, [Cmd, Pid, Cpu]);
+    }
+
+    #[test]
+    fn old_tables_migrate_unless_changed() {
+        let old_main = vec![Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd];
+        let mut v = vec![
+            Screen { name: "Main".into(), cols: old_main },
+            Screen { name: "I/O".into(), cols: vec![Pid, IoRate, Cmd] },
+            Screen { name: "Mine".into(), cols: vec![Pid, Cmd] },
+        ];
+        migrate_screens(&mut v);
+        assert_eq!(v[0], default_screens()[0]);
+        assert_eq!((v[1].name.as_str(), v[1].cols.len()), ("I/O", 3), "a changed one stays");
+        assert_eq!(v[2].cols, [Pid, Cmd]);
     }
 }

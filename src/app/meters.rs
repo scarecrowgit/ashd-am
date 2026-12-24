@@ -251,12 +251,12 @@ fn net(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         .child(
             head("net", cx)
                 .child(kit::spacer())
-                .child(div().id("if-prev").cursor_pointer().child(mono("‹ b", 11., cx).text_color(t.fg_muted)).on_click(cx.listener(|app, _, _, cx| {
+                .child(div().id("if-prev").cursor_pointer().child(mono("‹", 11., cx).text_color(t.fg_muted)).on_click(cx.listener(|app, _, _, cx| {
                     app.iface = app.iface.wrapping_sub(1);
                     cx.notify();
                 })))
                 .child(mono(ifc.name.clone(), 11., cx).font_weight(FontWeight::MEDIUM))
-                .child(div().id("if-next").cursor_pointer().child(mono("N ›", 11., cx).text_color(t.fg_muted)).on_click(cx.listener(|app, _, _, cx| {
+                .child(div().id("if-next").cursor_pointer().child(mono("n ›", 11., cx).text_color(t.fg_muted)).on_click(cx.listener(|app, _, _, cx| {
                     app.iface = app.iface.wrapping_add(1);
                     cx.notify();
                 }))),

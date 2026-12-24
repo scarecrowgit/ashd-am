@@ -350,14 +350,16 @@ impl Sampler {
             }
             let c = cur.procs.get(&(p.pid, p.starttime)).copied().unwrap_or_default();
             let pc = prev.and_then(|pr| pr.procs.get(&(p.pid, p.starttime)).copied());
-            let (cpu, io, iow, gpu) = match pc {
+            let mb = |now: u64, was: u64| now.saturating_sub(was) as f64 / dt / 1_048_576.0;
+            let (cpu, rd, wr, iow, gpu) = match pc {
                 Some(pc) => (
                     c.ticks.saturating_sub(pc.ticks) as f64 / clk / dt * 100.0,
-                    (c.rd + c.wr).saturating_sub(pc.rd + pc.wr) as f64 / dt / 1_048_576.0,
+                    mb(c.rd, pc.rd),
+                    mb(c.wr, pc.wr),
                     c.blkio.saturating_sub(pc.blkio) as f64 / clk / dt * 100.0,
                     c.gpu_ns.saturating_sub(pc.gpu_ns) as f64 / 1e9 / dt * 100.0,
                 ),
-                None => (0.0, 0.0, 0.0, 0.0),
+                None => (0.0, 0.0, 0.0, 0.0, 0.0),
             };
             let key = if p.kind == Kind::Thread { 0 } else { self.keys.get(&(p.pid, p.starttime)).copied().unwrap_or(0) };
             let user = self.user(p.uid);
@@ -382,7 +384,9 @@ impl Sampler {
                 start_t: p.start_t,
                 rd_bytes: p.rd,
                 wr_bytes: p.wr,
-                io_rate: io as f32,
+                io_rate: (rd + wr) as f32,
+                rd_rate: rd as f32,
+                wr_rate: wr as f32,
                 iowait: (iow as f32).min(100.0),
                 gpu: (gpu as f32).min(100.0),
                 ioprio: if live && p.kind != Kind::Kernel { inspect::ioprio(p.pid, p.nice) } else { None },

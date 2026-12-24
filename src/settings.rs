@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::columns::{ColId, Screen, default_screens, normalize};
+use crate::columns::{ColId, Screen, default_screens, migrate_screens, normalize};
 use crate::format::ClockFmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +69,8 @@ pub enum CpuStyle {
 #[serde(default)]
 pub struct Display {
     pub tree: bool,
+    /// A parent counts its children.
+    pub sum: bool,
     pub shadow: bool,
     pub hide_kernel: bool,
     pub hide_threads: bool,
@@ -90,6 +92,7 @@ impl Default for Display {
     fn default() -> Self {
         Display {
             tree: true,
+            sum: false,
             shadow: false,
             hide_kernel: true,
             hide_threads: true,
@@ -110,13 +113,14 @@ impl Default for Display {
 }
 
 /// The checkboxes of "Display options": (field, label, key hint).
-pub const DISPLAY_OPTS: [(&str, &str, &str); 16] = [
-    ("tree", "Tree view", "t"),
+pub const DISPLAY_OPTS: [(&str, &str, &str); 17] = [
+    ("tree", "Tree view", "T"),
     ("shadow", "Shadow other users' processes", ""),
-    ("hide_kernel", "Hide kernel threads", "K"),
+    ("sum", "A parent counts its children", ""),
+    ("hide_kernel", "Hide kernel threads", "Shift+K"),
     ("hide_threads", "Hide userland process threads", "H"),
     ("thread_color", "Display threads in a different color", ""),
-    ("path", "Show program path", "p"),
+    ("path", "Show program path", "P"),
     ("basename", "Highlight program basename", ""),
     ("large", "Highlight large numbers in memory counters", ""),
     ("highlight", "Highlight new and old processes", ""),
@@ -141,6 +145,7 @@ impl Display {
     fn field(&self, id: &str) -> Option<&bool> {
         Some(match id {
             "tree" => &self.tree,
+            "sum" => &self.sum,
             "shadow" => &self.shadow,
             "hide_kernel" => &self.hide_kernel,
             "hide_threads" => &self.hide_threads,
@@ -162,6 +167,7 @@ impl Display {
     fn field_mut(&mut self, id: &str) -> Option<&mut bool> {
         Some(match id {
             "tree" => &mut self.tree,
+            "sum" => &mut self.sum,
             "shadow" => &mut self.shadow,
             "hide_kernel" => &mut self.hide_kernel,
             "hide_threads" => &mut self.hide_threads,
@@ -208,16 +214,44 @@ pub const LAYOUTS: [(&str, Boxes); 4] = [
     ("Only processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false }),
 ];
 
+/// How tall the rows of the process list are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Tight,
+    #[default]
+    Normal,
+    Loose,
+}
+
+impl Density {
+    pub fn row_h(self) -> f32 {
+        match self {
+            Density::Tight => 20.,
+            Density::Normal => 22.,
+            Density::Loose => 26.,
+        }
+    }
+}
+
+/// Bumped when old files need more than defaults for new fields; see [`Settings::fix`].
+/// 1: the name column comes first, the "I/O" table became "Disk".
+const VERSION: u32 = 1;
+
 pub const INTERVALS: [u64; 6] = [100, 250, 500, 1000, 2000, 5000];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// 0 in files from before there was one.
+    #[serde(default = "u32::default")]
+    pub version: u32,
     pub interval_ms: u64,
     pub range: RangeKind,
     pub display: Display,
     pub boxes: Boxes,
     pub cpu_style: CpuStyle,
+    pub density: Density,
     pub screens: Vec<Screen>,
     pub screen: usize,
     pub sort: ColId,
@@ -227,11 +261,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            version: VERSION,
             interval_ms: 1000,
-            range: RangeKind::H24,
+            range: RangeKind::H1,
             display: Display::default(),
             boxes: Boxes::default(),
             cpu_style: CpuStyle::Bar,
+            density: Density::Normal,
             screens: default_screens(),
             screen: 0,
             sort: ColId::Cpu,
@@ -252,8 +288,12 @@ impl Settings {
         s
     }
 
-    /// Repair anything a hand edit could break.
+    /// Bring an older file up to date and repair anything a hand edit could break.
     pub fn fix(&mut self) {
+        if self.version < 1 {
+            migrate_screens(&mut self.screens);
+        }
+        self.version = VERSION;
         if self.screens.is_empty() {
             self.screens = default_screens();
         }
@@ -300,7 +340,7 @@ mod tests {
         back.fix();
         assert_eq!(back.range, RangeKind::M5);
         assert!(!back.display.path);
-        assert_eq!(*back.screens[0].cols.last().unwrap(), ColId::Cmd);
+        assert_eq!(back.screens[0].cols[0], ColId::Cmd);
         let mut bad: Settings = serde_json::from_str(r#"{"interval_ms": 7, "screens": [], "screen": 9}"#).unwrap();
         bad.fix();
         assert_eq!(bad.interval_ms, 1000);
@@ -309,6 +349,29 @@ mod tests {
         // settings saved before the battery box existed: it is on
         let old: Settings = serde_json::from_str(r#"{"boxes": {"cpu": true, "mem": false, "net": true, "gpu": true, "hist": true}}"#).unwrap();
         assert!(old.boxes.bat && !old.boxes.mem);
+    }
+
+    #[test]
+    fn a_file_from_before_lumen_loads() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"interval_ms": 500, "range": "24h", "preset": 2, "cpu_style": "graph", "display": {"tree": false},
+                "screens": [{"name": "Main", "cols": ["pid","user","pri","ni","virt","res","shr","s","cpu","graph","mem","time","cmd"]},
+                            {"name": "I/O", "cols": ["pid","user","iop","iorate","ior","iow","iowait","cmd"]},
+                            {"name": "Mine", "cols": ["cpu","pid","cmd"]}],
+                "screen": 1, "sort": "iorate", "invert": true}"#,
+        )
+        .unwrap();
+        assert_eq!(s.version, 0);
+        s.fix();
+        assert_eq!((s.version, s.interval_ms, s.range, s.screen, s.sort, s.invert), (VERSION, 500, RangeKind::H24, 1, ColId::IoRate, true));
+        assert_eq!(s.screens[..2], default_screens()[..]);
+        assert_eq!(s.screens[2].cols, [ColId::Cmd, ColId::Cpu, ColId::Pid]);
+        assert!(!s.display.tree && s.display.path);
+        // once migrated, a table set back to the old columns by hand stays
+        s.screens[0].name = "I/O".into();
+        let mut again: Settings = serde_json::from_str(&s.to_json()).unwrap();
+        again.fix();
+        assert_eq!(again.screens, s.screens);
     }
 
     #[test]

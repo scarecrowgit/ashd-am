@@ -270,7 +270,6 @@ pub fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, note: 
 }
 
 /// The hairline between groups of a [`menu`].
-#[allow(dead_code)]
 pub fn menu_rule(cx: &App) -> Div {
     div().h(px(1.)).flex_none().my(px(6.)).mx(px(10.)).bg(theme(cx).line)
 }

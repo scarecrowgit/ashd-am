@@ -49,10 +49,10 @@ Pure (unit-tested, no display):
 | `history.rs` | the time machine: sys frames (24 h), 5-min rollups (7 d), per-process tiers (keyframe + delta encoded; 2 s × 1 h, 10 s × 24 h), metas, events, power samples (2 s × 1 h, 10 s / 30 s × 8 d), bucketing (`Window`, `sys_series`, `proc_series`, `rows_at`) |
 | `power.rs` | battery accounting over power samples: spans between samples (boot clock for elapsed time, BOOTTIME − MONOTONIC for time asleep, > 3 min awake without a sample or a reboot = no data), usage per period, sessions since unplug / full, suspends, discharges, average draw, time left, derived lane events, chart series with gaps |
 | `store.rs` | jsonl persistence, trimming, single-writer locks (`lock` for sys / events, `power.lock` for `power.jsonl`) |
-| `table.rs` | hide / user / filter (`!regex`) / sort / tree with folding, search, tag-with-children |
-| `columns.rs` | column definitions, sort order, screens |
-| `keymap.rs` | every key → `Action` per mode (main, prompt, dialogs), the help text |
-| `settings.rs` | Setup state (`$XDG_CONFIG_HOME/ashd-am/settings.json`), ranges, presets |
+| `table.rs` | hide / user / sort / tree with folding (sums of folded branches) / search (`!regex`, a flat list, where it matched), tag-with-children |
+| `columns.rs` | columns, orders, the default tables and what a narrow table drops; the name is always the first column |
+| `keymap.rs` | every key → `Action` per mode (main, search, dialogs and dropdowns), the help text |
+| `settings.rs` | Setup state (`$XDG_CONFIG_HOME/ashd-am/settings.json`), ranges, layouts, row density; `version` + `fix()` migrate older files |
 | `theme.rs` | palettes from the embedded `assets/tokens.json`; state-file path |
 
 System access: `sys/process.rs` (all processes / threads), `sys/system.rs` (sensors,

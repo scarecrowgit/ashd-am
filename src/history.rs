@@ -47,6 +47,8 @@ pub struct PEnt {
     pub wr_kb: u32,
     /// Read + write, KB/s.
     pub io_kbs: u32,
+    /// The read half of it.
+    pub rd_kbs: u32,
     /// GPU ‰.
     pub gpu: u16,
     /// iowait ‰.
@@ -66,6 +68,7 @@ impl PEnt {
             rd_kb: (r.rd_bytes / 1024).min(u32::MAX as u64) as u32,
             wr_kb: (r.wr_bytes / 1024).min(u32::MAX as u64) as u32,
             io_kbs: (r.io_rate * 1024.0).round().clamp(0.0, u32::MAX as f32) as u32,
+            rd_kbs: (r.rd_rate * 1024.0).round().clamp(0.0, u32::MAX as f32) as u32,
             gpu: (r.gpu * 10.0).round().clamp(0.0, u16::MAX as f32) as u16,
             iowait: (r.iowait * 10.0).round().clamp(0.0, u16::MAX as f32) as u16,
         }
@@ -147,6 +150,8 @@ impl ProcMeta {
             rd_bytes: e.rd_kb as u64 * 1024,
             wr_bytes: e.wr_kb as u64 * 1024,
             io_rate: e.io_kbs as f32 / 1024.0,
+            rd_rate: e.rd_kbs as f32 / 1024.0,
+            wr_rate: e.io_kbs.saturating_sub(e.rd_kbs) as f32 / 1024.0,
             iowait: e.iowait as f32 / 10.0,
             gpu: e.gpu as f32 / 10.0,
             ioprio: None,
@@ -843,6 +848,8 @@ mod tests {
             rd_bytes: 0,
             wr_bytes: 0,
             io_rate: 0.0,
+            rd_rate: 0.0,
+            wr_rate: 0.0,
             iowait: 0.0,
             gpu: 0.0,
             ioprio: None,

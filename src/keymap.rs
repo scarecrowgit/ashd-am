@@ -68,17 +68,13 @@ pub fn from_gpui(key: &str, key_char: Option<&str>, shift: bool, ctrl: bool, alt
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromptKind {
-    Search,
-    Filter,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Modal {
     Kill,
     Setup,
     Help,
+    /// The "whose processes" dropdown.
     User,
+    /// The order dropdown.
     Sort,
     /// The layout dropdown in the top line.
     Layout,
@@ -89,14 +85,15 @@ pub enum Modal {
 impl Modal {
     /// A dropdown under its button, not a dialog over a scrim.
     pub fn is_menu(self) -> bool {
-        matches!(self, Modal::Layout)
+        matches!(self, Modal::User | Modal::Sort | Modal::Layout)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Main,
-    Prompt(PromptKind),
+    /// Typing into the search line.
+    Find,
     Modal(Modal),
 }
 
@@ -153,9 +150,9 @@ pub enum Action {
     Help,
     Setup,
     SetupColors,
-    Search,
-    Filter,
-    NextMatch,
+    Find,
+    /// The next match of a search; without one, the next network interface.
+    Next,
     SortMenu,
     UserMenu,
     LayoutMenu,
@@ -175,7 +172,6 @@ pub enum Action {
     Collapse,
     ToggleAllFolds,
     ToggleBox(Box_),
-    IfacePrev,
     IfaceNext,
     NextScreen,
     PrevScreen,
@@ -206,11 +202,12 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
         return Some(A::Quit);
     }
     match mode {
-        Mode::Prompt(kind) => match p.key {
+        Mode::Find => match p.key {
             Key::Escape => Some(A::PromptCancel),
             Key::Enter => Some(A::PromptDone),
             Key::Backspace => Some(A::PromptBack),
-            Key::F(3) if kind == PromptKind::Search => Some(A::NextMatch),
+            Key::Down | Key::F(3) => Some(A::MoveSel(1)),
+            Key::Up => Some(A::MoveSel(-1)),
             Key::Char(c) if !p.ctrl && !p.alt => Some(A::PromptChar(c)),
             _ => None,
         },
@@ -219,7 +216,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::Escape | Key::F(10) => return Some(A::Close),
                 Key::F(1) | Key::Char('q') if m == Modal::Help => return Some(A::Close),
                 Key::F(2) if m == Modal::Setup => return Some(A::Close),
-                Key::Char('B') | Key::Char('q') if m == Modal::Battery => return Some(A::Close),
+                Key::Char('b' | 'B' | 'q') if m == Modal::Battery => return Some(A::Close),
                 _ => {}
             }
             match m {
@@ -263,8 +260,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::Tab => A::NextScreen,
                 Key::F(1) => A::Help,
                 Key::F(2) => A::Setup,
-                Key::F(3) => A::Search,
-                Key::F(4) => A::Filter,
+                Key::F(3) | Key::F(4) => A::Find,
                 Key::F(5) => A::ToggleTree,
                 Key::F(6) => A::SortMenu,
                 Key::F(7) => A::Nice(-1),
@@ -274,12 +270,11 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::Char(c) => match c {
                     '{' => A::WiderRange,
                     '}' => A::NarrowerRange,
-                    'h' | '?' => A::Help,
+                    '?' => A::Help,
                     'S' | 'o' => A::Setup,
                     'C' => A::SetupColors,
-                    '/' => A::Search,
-                    'n' => A::NextMatch,
-                    '\\' | 'f' => A::Filter,
+                    '/' | '\\' | 'f' => A::Find,
+                    'n' => A::Next,
                     't' => A::ToggleTree,
                     '<' | ',' => A::SortPrev,
                     '>' | '.' => A::SortNext,
@@ -287,13 +282,13 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '[' => A::Nice(1),
                     'k' => A::Kill,
                     'q' => A::Quit,
-                    'H' => A::ToggleThreads,
+                    'h' | 'H' => A::ToggleThreads,
                     'K' => A::ToggleKernel,
                     'p' => A::TogglePath,
                     'P' => A::SortBy(ColId::Cpu),
                     'M' => A::SortBy(ColId::Mem),
                     'T' => A::SortBy(ColId::Time),
-                    'I' | 'r' => A::Invert,
+                    'i' | 'r' => A::Invert,
                     ' ' => A::TagMove,
                     'c' => A::TagChildren,
                     'U' => A::UntagAll,
@@ -305,7 +300,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     's' => A::Tab(DetailTab::Trace),
                     'x' => A::Tab(DetailTab::Locks),
                     'a' => A::Tab(DetailTab::Affinity),
-                    'i' => A::Tab(DetailTab::Io),
+                    'I' => A::Tab(DetailTab::Io),
                     'w' => A::Tab(DetailTab::Info),
                     '+' | '=' => A::Expand,
                     '-' => A::Collapse,
@@ -316,8 +311,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '4' => A::ToggleBox(Box_::Gpu),
                     '5' => A::ToggleBox(Box_::Hist),
                     '6' => A::ToggleBox(Box_::Bat),
-                    'B' => A::Battery,
-                    'b' => A::IfacePrev,
+                    'b' | 'B' => A::Battery,
                     'N' => A::IfaceNext,
                     _ => return None,
                 },
@@ -346,7 +340,7 @@ pub fn sig_after_digit(buf: &str, d: u8) -> (String, Option<i32>) {
 }
 
 /// Shown in the help dialog only on a machine with a battery.
-pub const HELP_BATTERY: (&str, &[(&str, &str)]) = ("Battery", &[("B", "battery usage: screen time, sleep drain, health"), ("6", "battery meter and charts")]);
+pub const HELP_BATTERY: (&str, &[(&str, &str)]) = ("Battery", &[("b", "battery usage: screen time, sleep drain, health"), ("6", "battery meter and charts")]);
 
 /// The help dialog: (section, [(keys, what)]).
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -365,19 +359,19 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("F5 t", "tree / list"),
             ("+ − *", "expand / collapse / all"),
-            ("H", "userland threads"),
-            ("K", "kernel threads"),
+            ("h", "userland threads"),
+            ("⇧K", "kernel threads"),
             ("p", "program path"),
             ("u", "only one user"),
             ("1–5", "toggle boxes"),
-            ("b N", "network interface"),
+            ("n ⇧N", "next network interface"),
         ],
     ),
     (
         "Sorting",
-        &[("F6 < > , .", "pick sort column"), ("P M T", "cpu / memory / time"), ("I r", "invert order"), ("click header", "sort, click again inverts")],
+        &[("F6 < > , .", "pick sort column"), ("⇧P ⇧M ⇧T", "cpu / memory / time"), ("i r", "invert order"), ("click header", "sort, click again inverts")],
     ),
-    ("Find", &[("F3 / F4 \\ f", "search: shows only matching processes"), ("!regex", "regex search (btop)"), ("Esc", "clear the search")]),
+    ("Find", &[("F3 / F4 \\ f", "search: shows only matching processes"), ("n", "next match"), ("!regex", "search by pattern"), ("Esc", "clear the search")]),
     (
         "Act",
         &[
@@ -385,8 +379,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("F7 ]  F8 [", "nice − / nice +"),
             ("Space", "tag and move down"),
             ("c", "tag with children"),
-            ("U", "untag all"),
-            ("F", "follow process"),
+            ("⇧U", "untag all"),
+            ("⇧F", "follow process"),
             ("Z z", "pause updates"),
         ],
     ),
@@ -399,8 +393,9 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ("s", "trace syscalls (strace)"),
             ("x", "file locks"),
             ("a", "cpu affinity"),
-            ("i", "i/o priority"),
+            ("⇧I", "i/o priority"),
             ("F2 S o", "setup"),
+            ("F1 ?", "these keys"),
             ("F10 q", "quit"),
         ],
     ),
@@ -432,7 +427,13 @@ mod tests {
     fn main_mode_bindings() {
         let m = |k: &str, c: &str, s: bool| action(Mode::Main, key(k, Some(c), s));
         assert_eq!(m("h", "H", true), Some(Action::ToggleThreads));
-        assert_eq!(m("h", "h", false), Some(Action::Help));
+        assert_eq!(m("h", "h", false), Some(Action::ToggleThreads));
+        assert_eq!(m("/", "?", true), Some(Action::Help));
+        assert_eq!(m("i", "i", false), Some(Action::Invert));
+        assert_eq!(m("i", "I", true), Some(Action::Tab(DetailTab::Io)));
+        assert_eq!(m("n", "n", false), Some(Action::Next));
+        assert_eq!(m("n", "N", true), Some(Action::IfaceNext));
+        assert_eq!(m("b", "b", false), Some(Action::Battery));
         assert_eq!(m("p", "P", true), Some(Action::SortBy(ColId::Cpu)));
         assert_eq!(m("p", "p", false), Some(Action::TogglePath));
         assert_eq!(m("[", "{", true), Some(Action::WiderRange));
@@ -453,10 +454,10 @@ mod tests {
 
     #[test]
     fn prompt_and_modal_bindings() {
-        let p = Mode::Prompt(PromptKind::Search);
+        let p = Mode::Find;
         assert_eq!(action(p, key("q", Some("q"), false)), Some(Action::PromptChar('q')));
-        assert_eq!(action(p, key("f3", None, false)), Some(Action::NextMatch));
-        assert_eq!(action(Mode::Prompt(PromptKind::Filter), key("f3", None, false)), None);
+        assert_eq!(action(p, key("f3", None, false)), Some(Action::MoveSel(1)));
+        assert_eq!(action(p, key("n", Some("n"), false)), Some(Action::PromptChar('n')));
         assert_eq!(action(p, key("escape", None, false)), Some(Action::PromptCancel));
         let k = Mode::Modal(Modal::Kill);
         assert_eq!(action(k, key("9", Some("9"), false)), Some(Action::SigDigit(9)));
