@@ -51,6 +51,8 @@ pub struct Moment {
     pub snap: Option<Arc<Snapshot>>,
     pub vis: Vec<VisRow>,
     pub sel: Option<usize>,
+    /// The chosen process (index into `rows`) while the list is empty: the panel keeps it.
+    pub unlisted: Option<usize>,
     pub series: Arc<SysSeries>,
     /// Keys started / exiting near the cursor.
     pub new_keys: HashSet<Key>,
@@ -69,7 +71,7 @@ pub struct Moment {
 
 impl Moment {
     pub fn sel_row(&self) -> Option<&ProcRow> {
-        self.sel.and_then(|i| self.vis.get(i)).map(|v| &self.rows[v.ix])
+        self.sel.and_then(|i| self.vis.get(i)).map(|v| v.ix).or(self.unlisted).map(|i| &self.rows[i])
     }
     pub fn frac(&self) -> f32 {
         if self.win.n > 1 { self.idx as f32 / (self.win.n - 1) as f32 } else { 1.0 }
@@ -120,7 +122,8 @@ pub struct AmApp {
     pub iface: usize,
     /// What the last action did, shown in the footer for a few seconds.
     pub toast: Option<(String, Instant)>,
-    /// The window's width class, taken at every render.
+    /// The window's width and its class, taken at every render.
+    pub win_w: f32,
     pub widths: kit::Widths,
     pub scroll_top: usize,
     pub body_rows: Rc<Cell<usize>>,
@@ -241,6 +244,7 @@ impl AmApp {
             side_open: false,
             iface: 0,
             toast: None,
+            win_w: 1232.,
             widths: kit::Widths::of(1232.),
             scroll_top: 0,
             body_rows: Rc::new(Cell::new(20)),
@@ -411,7 +415,7 @@ impl AmApp {
             (frame, rows)
         } else {
             let h = self.hist.read();
-            let frame = h.as_ref().ok().and_then(|h| h.sys_at(t).cloned()).unwrap_or_default();
+            let frame = h.as_ref().ok().and_then(|h| h.sys_over(&win, idx).or_else(|| h.sys_at(t).cloned())).unwrap_or_default();
             let rows = match &self.hist_rows {
                 Some((qt, v, r)) if *qt == t && *v == version => r.clone(),
                 _ => {
@@ -474,6 +478,7 @@ impl AmApp {
             sel = Some(0);
             self.sel = Some(rows[vis[0].ix].pid);
         }
+        let unlisted = if vis.is_empty() { self.sel.and_then(|p| rows.iter().position(|r| r.pid == p)) } else { None };
         // keep the selection on screen after keyboard moves
         let page = self.body_rows.get().max(1);
         if let Some(si) = sel
@@ -507,7 +512,7 @@ impl AmApp {
             });
         }
 
-        let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
+        let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, unlisted, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
         m.gone = self.find_gone(&m);
         m
     }
@@ -727,8 +732,7 @@ impl AmApp {
             Action::IfaceNext => self.iface = self.iface.wrapping_add(1),
             Action::NextScreen | Action::PrevScreen => {
                 let n = self.s.screens.len();
-                self.s.screen = if a == Action::NextScreen { (self.s.screen + 1) % n } else { (self.s.screen + n - 1) % n };
-                self.save_settings(cx);
+                self.show_table(if a == Action::NextScreen { (self.s.screen + 1) % n } else { (self.s.screen + n - 1) % n }, cx);
             }
             Action::ClearFilter if self.widths.narrow && self.side_open => self.side_open = false,
             Action::ClearFilter => {
@@ -858,6 +862,16 @@ impl AmApp {
         self.hover = None;
         self.save_settings(cx);
         cx.notify();
+    }
+
+    /// Another table, in the order it is made for: disk traffic, or processor time.
+    pub fn show_table(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i == self.s.screen {
+            return;
+        }
+        self.s.screen = i;
+        (self.s.sort, self.s.invert) = (if procs::is_disk_table(self.s.cols()) { ColId::IoRate } else { ColId::Cpu }, false);
+        self.screens_changed(cx);
     }
 
     /// Show the parts of one of the named layouts.
@@ -1037,7 +1051,8 @@ impl AmApp {
 impl Render for AmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
-        self.widths = kit::Widths::of(f32::from(window.viewport_size().width));
+        self.win_w = f32::from(window.viewport_size().width);
+        self.widths = kit::Widths::of(self.win_w);
         // only a narrow window shows the panel instead of the list
         self.side_open &= self.widths.narrow;
         let m = self.moment();

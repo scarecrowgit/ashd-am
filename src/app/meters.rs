@@ -10,7 +10,7 @@ use super::kit::{self, Widths, bar, mono};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
 use crate::format;
-use crate::keymap::{Action, Modal};
+use crate::keymap::{Action, Box_, Modal};
 use crate::model::{BatStatus, IfaceInfo, PowerFrame};
 use crate::power;
 use crate::settings::CpuStyle;
@@ -38,35 +38,57 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
     let has_gpu = m.snap.as_ref().is_none_or(|s| s.machine.gpu.is_some());
     let bat = m.pseries.is_some();
 
-    // (share of the width, the same at 1100 and below, content)
-    let mut cols: Vec<(f32, f32, Load)> = Vec::new();
+    let grid = CoreGrid::of(m, bat);
+    // (part, share of the width, the same at 1100 and below)
+    let mut parts: Vec<(Box_, f32, f32)> = Vec::new();
     if b.cpu {
-        let grid = CoreGrid::of(m, bat);
         let (wide, mid) = match grid.cols {
             ..=2 => (1.7, 1.4),
             3 => (2.2, 1.6),
             _ => (2.75, 1.85),
         };
-        cols.push((wide, mid, cpu(app, m, &grid, &t, cx)));
+        parts.push((Box_::Cpu, wide, mid));
     }
     if b.mem {
-        cols.push((1., 1.1, mem(m, w, &t, cx)));
+        parts.push((Box_::Mem, 1., 1.1));
     }
     if b.net {
-        cols.push((1., 1., net(app, m, &t, cx)));
+        parts.push((Box_::Net, 1., 1.));
     }
     if b.gpu && has_gpu {
-        cols.push((1., 1., gpu(m, w, &t, cx)));
+        parts.push((Box_::Gpu, 1., 1.));
     }
     if b.disk {
-        cols.push((if bat { 1.1 } else { 1.24 }, 1.05, disks(m, w, &t, cx)));
+        parts.push((Box_::Disk, if bat { 1.1 } else { 1.24 }, 1.05));
     }
     if b.bat && bat {
-        cols.push((1.1, 1., battery(app, m, w, &t, cx)));
+        parts.push((Box_::Bat, 1.1, 1.25));
     }
-    if cols.is_empty() {
+    if parts.is_empty() {
         return div().into_any_element();
     }
+    let share = |wide: f32, mid: f32| if w.narrow { 1. } else if w.mid { mid } else { wide };
+    let all: f32 = parts.iter().map(|p| share(p.1, p.2)).sum();
+    let ends = parts.len() - 1;
+    let cols: Vec<(f32, f32, Load)> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, (part, wide, mid))| {
+            // what is left between the paddings below
+            let side = if w.mid { 14. } else { 16. };
+            let pads = if i == 0 { 20. } else { side + 1. } + if i == ends { 20. } else { side };
+            let room = app.win_w * share(wide, mid) / all - pads;
+            let load = match part {
+                Box_::Cpu => cpu(app, m, &grid, room, &t, cx),
+                Box_::Mem => mem(m, w, room, &t, cx),
+                Box_::Net => net(app, m, room, &t, cx),
+                Box_::Gpu => gpu(m, w, room, &t, cx),
+                Box_::Disk => disks(m, w, room, &t, cx),
+                Box_::Bat | Box_::Hist => battery(app, m, w, room, &t, cx),
+            };
+            (wide, mid, load)
+        })
+        .collect();
 
     let last = cols.len() - 1;
     let cells = cols.into_iter().enumerate().map(|(i, (wide, mid, load))| {
@@ -77,13 +99,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         } else {
             (16., 11., 12.)
         };
-        let share = if w.narrow {
-            1.
-        } else if w.mid {
-            mid
-        } else {
-            wide
-        };
+        let share = share(wide, mid);
         let click = load.click.clone();
         // the padding goes inside, or it would count against the shares
         kit::grow(div(), share).min_w_0().h_full().child(
@@ -133,8 +149,13 @@ struct Load {
 
 // ── pieces ────────────────────────────────────────────────────────────────────────────────
 
+/// No room for the unit of a rate in the head: the number is in MB/s then.
+fn unitless(w: Widths, room: f32) -> bool {
+    w.mid || room < 125.
+}
+
 /// "6.7G Memory": the value large, its unit and the name after it (under it in a narrow window).
-fn head(value: String, unit: &str, name: &'static str, w: Widths, t: &Theme) -> Div {
+fn head(value: String, unit: &str, name: &'static str, w: Widths, room: f32, t: &Theme) -> Div {
     let big = div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.strong);
     let small = |s: String| div().flex_none().text_size(px(13.)).text_color(t.fg_muted).child(s);
     if w.narrow {
@@ -153,7 +174,7 @@ fn head(value: String, unit: &str, name: &'static str, w: Widths, t: &Theme) -> 
         .whitespace_nowrap()
         .line_height(px(30.))
         .child(big.text_size(px(24.)).pt(px(1.)).child(value))
-        .when(!unit.is_empty() && !w.mid, |d| d.child(small(unit.into()).pt(px(5.)).ml(px(-3.))))
+        .when(!unit.is_empty() && !unitless(w, room), |d| d.child(small(unit.into()).pt(px(5.)).ml(px(-3.))))
         .child(small(name.into()).pt(px(5.)))
 }
 
@@ -174,6 +195,13 @@ fn caption(left: impl IntoElement, right: String, t: &Theme) -> Div {
         .child(div().flex_none().child(right))
 }
 
+/// The left text of a caption, or nothing when it would have to be cut: a number cut in two
+/// says something else.
+fn whole(text: String, right: &str, room: f32) -> String {
+    let n = text.chars().count() + right.chars().count();
+    if n as f32 * 6.6 + 6. > room { String::new() } else { text }
+}
+
 fn source(text: impl Into<gpui::SharedString>, t: &Theme) -> Div {
     kit::clipped(text, t.subtle).flex_1()
 }
@@ -185,6 +213,24 @@ struct RowFmt {
     value: f32,
     color: Hsla,
     w: Widths,
+    /// The width of the column.
+    room: f32,
+}
+
+/// What a line between a name and a value needs to still say something.
+const LINE_MIN: f32 = 12.;
+/// The extra text of a row in a wide window, with its gap.
+const MORE_W: f32 = 105.;
+
+impl RowFmt {
+    /// The lines give way first: names and values stay whole.
+    fn lined(&self) -> bool {
+        !self.w.mid && self.room >= self.name + self.value + 16. + LINE_MIN
+    }
+
+    fn more(&self) -> bool {
+        self.w.wide && self.room >= self.name + self.value + 16. + LINE_MIN + MORE_W
+    }
 }
 
 struct Row {
@@ -210,11 +256,12 @@ fn value(text: impl Into<gpui::SharedString>, t: &Theme, cx: &Context<AmApp>) ->
 
 impl Row {
     fn draw(self, f: RowFmt, t: &Theme, cx: &Context<AmApp>) -> AnyElement {
-        let lined = self.share.is_some() && !f.w.mid;
+        let lined = self.share.is_some() && f.lined();
         let name = kit::clipped(self.name, t.fg_muted);
         // Ash's face is wider
         let room = f.name + if t.name == ThemeName::Ash { 4. } else { 0. };
         line_box()
+            .when(!f.lined(), |d| d.gap(px(6.)))
             // a name without a line may use the room of the line
             .child(match (lined, f.name > 0.) {
                 (true, true) => name.flex_none().w(px(room)),
@@ -222,8 +269,8 @@ impl Row {
                 _ => name.flex_1(),
             })
             .when_some(self.share.filter(|_| lined), |d, s| d.child(bar(s, 2., f.color, cx).min_w(px(12.))))
-            .when_some(self.more.filter(|_| f.w.wide), |d, x| d.child(value(x, t, cx).text_color(t.subtle).min_w(px(87.)).mr(px(10.)).flex().justify_end()))
-            .child(value(self.value, t, cx).when(!f.w.mid, |d| d.min_w(px(f.value)).flex().justify_end()))
+            .when_some(self.more.filter(|_| f.more()), |d, x| d.child(value(x, t, cx).text_color(t.subtle).min_w(px(87.)).mr(px(10.)).flex().justify_end()))
+            .child(value(self.value, t, cx).when(f.lined(), |d| d.min_w(px(f.value)).flex().justify_end()))
             .into_any_element()
     }
 }
@@ -311,7 +358,18 @@ impl CoreGrid {
     }
 }
 
-fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>) -> Load {
+/// Drop facts until the rest fits into `room`: those that give way first, first.
+fn fit_facts(mut facts: Vec<(String, u8)>, room: f32) -> Vec<(String, u8)> {
+    // mono 12, 12 px between them
+    let width = |f: &[(String, u8)]| f.iter().map(|x| x.0.chars().count() as f32 * 7.2 + 12.).sum::<f32>();
+    while width(&facts) > room {
+        let Some(first) = facts.iter().map(|f| f.1).max() else { break };
+        facts.retain(|f| f.1 != first);
+    }
+    facts
+}
+
+fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
     let (f, o, w, gone) = (&m.frame, &app.s.display, app.widths, gone(m));
     let color = t.prism[0];
     let load = if gone { NONE.to_string() } else { f.load.map(|l| if l < 10. { format!("{l:.2}") } else { format!("{l:.1}") }).join(" ") };
@@ -319,29 +377,29 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
     let power = m.power.as_ref().filter(|_| !gone && o.watts);
     let cores_w = rapl.map(|r| r.cores).or_else(|| power.and_then(|p| p.cores_w));
 
-    // facts on the right of the head
-    let mut facts: Vec<String> = Vec::new();
+    // facts on the right of the head, each with how early it gives way when they do not fit
+    let mut facts: Vec<(String, u8)> = Vec::new();
     if !gone {
         if w.wide {
-            facts.extend([format!("programs {}", one(f.usr)), format!("kernel {}", one(f.sys)), format!("rest {}", one(f.nice + f.irq))]);
+            facts.extend([(format!("programs {}", one(f.usr)), 5), (format!("kernel {}", one(f.sys)), 5), (format!("rest {}", one(f.nice + f.irq)), 5)]);
         }
-        // three columns of a laptop have room for either this or the load
-        if !w.mid && o.freq && (grid.cols != 3 || w.wide) {
-            facts.extend(f.freq.map(|g| format!("{g:.1} GHz")));
+        if !w.mid && o.freq {
+            facts.extend(f.freq.map(|g| (format!("{g:.1} GHz"), 3)));
         }
         if o.temp {
-            facts.extend(f.ctemp.map(celsius));
+            facts.extend(f.ctemp.map(|c| (celsius(c), 1)));
         }
         // a laptop has it in the battery column
         if !w.mid && !app.has_battery() {
-            facts.extend(rapl.map(|r| format!("{} W", format::watts(r.package as f64))));
+            facts.extend(rapl.map(|r| (format!("{} W", format::watts(r.package as f64)), 4)));
         }
         if !w.mid && grid.free() == 0 {
-            facts.push(format!("load {load}"));
+            facts.push((format!("load {load}"), 2));
         }
     }
-    let head = head(if gone { NONE.into() } else { percent(f.cpu) }, "", "Processor", w, t)
-        .when(!w.narrow, |d| d.child(div().flex_1().flex().justify_end().gap(px(12.)).pt(px(5.)).children(facts.into_iter().map(|x| mono(x, 12., cx).flex_none().text_color(t.subtle)))));
+    let facts = fit_facts(facts, room - 113.);
+    let head = head(if gone { NONE.into() } else { percent(f.cpu) }, "", "Processor", w, room, t)
+        .when(!w.narrow, |d| d.child(div().flex_1().flex().justify_end().gap(px(12.)).pt(px(5.)).children(facts.into_iter().map(|(x, _)| mono(x, 12., cx).flex_none().text_color(t.subtle)))));
 
     let machine = m.snap.as_ref().map(|s| s.machine.clone()).unwrap_or_default();
     let split = |c: usize| -> (f32, f32) {
@@ -413,7 +471,7 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
             .child(div().flex().gap(px(gap)).children(columns).children((0..missing).map(|_| div().flex_1())))
     });
     let mut body = vec![div().flex().gap(px(if w.mid { 16. } else { 28. })).children(dies).into_any_element()];
-    let fmt = RowFmt { name: 0., value: 0., color, w };
+    let fmt = RowFmt { name: 0., value: 0., color, w, room };
     let mut under = vec![row("Load", load, None)];
     under.extend(cores_w.map(|c| row("Cores and cache", format!("{} W", format::watts(c as f64)), None)));
     body.extend(under.into_iter().take(grid.free()).map(|r| r.draw(fmt, t, cx)));
@@ -422,7 +480,7 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, t: &Theme, cx: &Context<AmApp>)
 
 // ── memory ────────────────────────────────────────────────────────────────────────────────
 
-fn mem(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
+fn mem(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
     let (f, gone) = (&m.frame, gone(m));
     // the size does not change: at a moment without data it is the one of now
     let now = m.snap.as_ref().map(|s| &s.frame);
@@ -430,7 +488,7 @@ fn mem(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
     let total = or_now(f.mtot, now.map(|n| n.mtot)).max(0.001);
     let swap = or_now(f.stot, now.map(|n| n.stot));
     let color = t.prism[1];
-    let fmt = RowFmt { name: 46., value: 36., color, w };
+    let fmt = RowFmt { name: 46., value: 36., color, w, room };
     let r = |name: &str, v: f32, of: f32| if gone { row(name, NONE, 0.0) } else { row(name, gb(v), v / of) };
     let mut rows = vec![
         r("Used", f.mem, total),
@@ -443,9 +501,9 @@ fn mem(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
         rows.push(r("Swap", f.swap, swap));
     }
     let left = if gone { NONE.into() } else { format!("{} left", gb(f.avail)) };
-    let mut body = vec![caption(source(format!("of {}", gb(total)), t), left, t).into_any_element()];
+    let mut body = vec![caption(source(whole(format!("of {}", gb(total)), &left, room), t), left, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| r.draw(fmt, t, cx)));
-    Load { share: if gone { 0.0 } else { f.mem / total }, color, head: head(if gone { NONE.into() } else { gb(f.mem) }, "", "Memory", w, t), body, click: None }
+    Load { share: if gone { 0.0 } else { f.mem / total }, color, head: head(if gone { NONE.into() } else { gb(f.mem) }, "", "Memory", w, room, t), body, click: None }
 }
 
 // ── network ───────────────────────────────────────────────────────────────────────────────
@@ -458,14 +516,14 @@ fn iface_note(i: &IfaceInfo) -> String {
     format!("{}, {}", i.addr.split('/').next().unwrap_or(&i.addr), i.link)
 }
 
-fn net(app: &AmApp, m: &Moment, t: &Theme, cx: &mut Context<AmApp>) -> Load {
+fn net(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &mut Context<AmApp>) -> Load {
     let (w, gone) = (app.widths, gone(m));
     let color = t.prism[2];
     let ifaces = m.snap.as_ref().map(|s| s.ifaces.clone()).unwrap_or_default();
     let i = app.iface_index();
     let Some(ifc) = ifaces.get(i).cloned() else {
         let body = vec![caption(source("no interface", t), String::new(), t).into_any_element()];
-        return Load { share: 0.0, color, head: head(NONE.into(), "", "Network", w, t), body, click: None };
+        return Load { share: 0.0, color, head: head(NONE.into(), "", "Network", w, room, t), body, click: None };
     };
     let point = m.frame.net_of(&ifc.name).cloned().unwrap_or_default();
     let (down, up) = m.series.net_of(&ifc.name).unwrap_or_default();
@@ -493,7 +551,7 @@ fn net(app: &AmApp, m: &Moment, t: &Theme, cx: &mut Context<AmApp>) -> Load {
     let link = if ifc.up { ifc.link.clone() } else { "off".into() };
     let mut body = vec![caption(pick, link, t).into_any_element()];
 
-    let fmt = RowFmt { name: 0., value: 0., color, w };
+    let fmt = RowFmt { name: 0., value: 0., color, w, room };
     if gone {
         body.extend([row("In", NONE, 0.0), row("Out", NONE, 0.0), row("All", NONE, None)].map(|r| r.draw(fmt, t, cx)));
     } else {
@@ -514,31 +572,34 @@ fn net(app: &AmApp, m: &Moment, t: &Theme, cx: &mut Context<AmApp>) -> Load {
             );
             body.push(spark(vals, max, Plot { top: 4.5, height: 22. }, color, 1.5, t).w_full().h(px(27.)).into_any_element());
         }
-        body.push(row("All", format!("{}, {}", format::bytes(point.rx_total), format::bytes(point.tx_total)), None).draw(fmt, t, cx));
+        let all = format!("{}, {}", format::bytes(point.rx_total), format::bytes(point.tx_total));
+        // in the narrowest column the numbers stand alone rather than behind a "…"
+        let name = if all.chars().count() as f32 * 7.2 + 24. > room { "" } else { "All" };
+        body.push(row(name, all, None).draw(fmt, t, cx));
     }
     if open && !w.narrow {
         let items = ifaces.iter().enumerate().map(|(k, x)| app.menu_item(("iface", k), k, x.name.clone(), iface_note(x), k == i, cx).into_any_element()).collect();
         body.push(kit::menu(300., |c| c.left(px(9.)).top(px(62.)), items, cx).into_any_element());
     }
-    let (n, unit) = match (gone, w.mid) {
+    let (n, unit) = match (gone, unitless(w, room)) {
         (true, _) => (NONE.into(), ""),
         // without its unit the number is always in MB/s
         (_, true) => (one(point.down), ""),
         _ => net_rate(point.down),
     };
-    Load { share: if gone { 0.0 } else { share }, color, head: head(n, unit, "Network", w, t), body, click: None }
+    Load { share: if gone { 0.0 } else { share }, color, head: head(n, unit, "Network", w, room, t), body, click: None }
 }
 
 // ── graphics ──────────────────────────────────────────────────────────────────────────────
 
-fn gpu(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
+fn gpu(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
     let gone = gone(m);
     let info = m.snap.as_ref().and_then(|s| s.machine.gpu.clone()).unwrap_or_default();
     // a frame without the card is a moment without its numbers
     let none = gone || m.frame.gpu.is_none();
     let g = m.frame.gpu.clone().unwrap_or_default();
     let color = t.prism[3];
-    let fmt = RowFmt { name: 38., value: 50., color, w };
+    let fmt = RowFmt { name: 38., value: 50., color, w, room };
     let r = |name: &str, v: String, share: Option<f32>| if none { row(name, NONE, share.map(|_| 0.0)) } else { row(name, v, share) };
     let clock = r(
         "Clock",
@@ -578,7 +639,7 @@ fn gpu(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
     let left = div().id("gpu-name").flex_1().min_w_0().flex().child(source(left, t)).tooltip(move |_, cx| kit::tooltip(name.clone(), cx));
     let mut body = vec![caption(left, right, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| r.draw(fmt, t, cx)));
-    Load { share: if none { 0.0 } else { g.util / 100.0 }, color, head: head(if none { NONE.into() } else { percent(g.util) }, "", "Graphics", w, t), body, click: None }
+    Load { share: if none { 0.0 } else { g.util / 100.0 }, color, head: head(if none { NONE.into() } else { percent(g.util) }, "", "Graphics", w, room, t), body, click: None }
 }
 
 // ── disks ─────────────────────────────────────────────────────────────────────────────────
@@ -595,10 +656,10 @@ fn mount_name(dir: &str, home: &str) -> String {
     removable.or_else(|| dir.strip_prefix("/media/")).or_else(|| dir.strip_prefix("/mnt/")).unwrap_or(dir).to_string()
 }
 
-fn disks(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
+fn disks(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
     let (f, gone) = (&m.frame, gone(m));
     let color = t.prism[4];
-    let fmt = RowFmt { name: 66., value: 58., color, w };
+    let fmt = RowFmt { name: 66., value: 58., color, w, room };
     let keep = |mut r: Row| {
         r.more = r.more.or(Some(String::new()));
         r
@@ -622,10 +683,10 @@ fn disks(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
         }
     }
     let disk = f.disk.as_ref().filter(|_| !gone);
-    let room = ROWS - 2 - rows.len();
+    let spare = ROWS - 2 - rows.len();
     let heat = disk.and_then(|d| d.temp).map(|c| row("Heat", celsius(c), c / 100.0));
     let wait = disk.and_then(|d| d.wait).map(|ms| row("Answers in", format!("{} ms", one(ms)), None));
-    rows.extend(heat.into_iter().chain(wait).take(room));
+    rows.extend(heat.into_iter().chain(wait).take(spare));
     for (name, v) in [("Read", f.dr), ("Write", f.dw)] {
         rows.push(if gone { row(name, NONE, 0.0) } else { row(name, if v < 9.95 { format!("{v:.1} MB/s") } else { format!("{v:.0} MB/s") }, v / 200.0) });
     }
@@ -640,7 +701,7 @@ fn disks(m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
     let mut body = vec![caption(source(name, t), busy, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| keep(r).draw(fmt, t, cx)));
     let (v, unit) = if gone { (NONE.into(), "") } else { (one(sum), "MB/s") };
-    Load { share: if gone { 0.0 } else { share }, color, head: head(v, unit, "Disks", w, t), body, click: None }
+    Load { share: if gone { 0.0 } else { share }, color, head: head(v, unit, "Disks", w, room, t), body, click: None }
 }
 
 // ── battery ───────────────────────────────────────────────────────────────────────────────
@@ -661,11 +722,11 @@ fn unplugged(app: &AmApp, p: &PowerFrame, t: f64) -> Option<String> {
     Some(format::clock(s.start, fmt))
 }
 
-fn battery(app: &AmApp, m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -> Load {
+fn battery(app: &AmApp, m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
     let info = m.snap.as_ref().and_then(|s| s.battery.clone()).unwrap_or_default();
     // white: the battery is not a load
     let color = t.fg;
-    let fmt = RowFmt { name: 66., value: 44., color, w };
+    let fmt = RowFmt { name: 66., value: 44., color, w, room };
     let watts = |v: f32| format!("{} W", format::watts(v as f64));
     // a line full at what this kind of machine draws when it works hard
     let of = |v: f32| v / 15.0;
@@ -700,12 +761,12 @@ fn battery(app: &AmApp, m: &Moment, w: Widths, t: &Theme, cx: &Context<AmApp>) -
     let level = m.power.as_ref().map(|p| p.level);
     let full = info.full.map(|f| format!("{f:.1} Wh")).unwrap_or_default();
     let health = info.health().map(|h| format!("{} healthy", percent(h))).unwrap_or_default();
-    let mut body = vec![caption(source(full, t), health, t).into_any_element()];
+    let mut body = vec![caption(source(whole(full, &health, room), t), health, t).into_any_element()];
     body.extend(rows.into_iter().map(|r| r.draw(fmt, t, cx)));
     Load {
         share: level.unwrap_or(0.0) / 100.0,
         color,
-        head: head(level.map(percent).unwrap_or_else(|| NONE.into()), "", "Battery", w, t),
+        head: head(level.map(percent).unwrap_or_else(|| NONE.into()), "", "Battery", w, room, t),
         body,
         click: Some(Action::Battery),
     }
@@ -754,6 +815,18 @@ mod tests {
         let n = |d| mount_name(d, "/home/me");
         assert_eq!((n("/"), n("/home/me"), n("/home/me/media"), n("/home/mel")), ("/".into(), "~".into(), "~/media".into(), "/home/mel".into()));
         assert_eq!((n("/run/media/me/KINGSTON"), n("/mnt/archive"), n("/nix")), ("KINGSTON".into(), "archive".into(), "/nix".into()));
+    }
+
+    #[test]
+    fn facts_that_fit() {
+        let all = || vec![("programs 49.8".to_string(), 5), ("4.2 GHz".to_string(), 3), ("66 °C".to_string(), 1), ("load 12.2 15.2 15.9".to_string(), 2)];
+        let left = |room| fit_facts(all(), room).into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(left(400.).len(), 4);
+        assert_eq!(left(300.), ["4.2 GHz", "66 °C", "load 12.2 15.2 15.9"]);
+        assert_eq!(left(200.), ["66 °C", "load 12.2 15.2 15.9"]);
+        assert_eq!(left(60.), ["66 °C"]);
+        assert!(left(10.).is_empty());
+        assert_eq!((whole("of 31.3G".into(), "25.5G left", 130.), whole("of 31.3G".into(), "25.5G left", 110.)), ("of 31.3G".into(), "".into()));
     }
 
     #[test]

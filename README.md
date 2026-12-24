@@ -23,8 +23,8 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   days; where the draw goes (RAPL); each day by the hour; the last nights with their drain and
   the last stretches from one charger to the next. Hours with no samples stay empty, they are
   never counted as idle
-- **time cursor**: hover a chart to preview a moment, click to pin it, `←` `→` (`⇧` ×10) to
-  step, `{` `}` for the range (5 min, 1 h, 24 h, 7 days). The table, meters and detail panel
+- **time cursor**: hover the history to preview a moment, click to pin it, `←` `→` (`⇧` ×10) to
+  step, `{` `}` for the range (5 min, 1 h, 24 h, 7 days). The list, the loads and the panel
   all show that moment
 - process list: tree or list, folding (a folded branch shows the sum of what is inside),
   threads (`h`), kernel threads (`K`), any order (`F6`, `i` turns it over), a search that

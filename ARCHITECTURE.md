@@ -46,7 +46,7 @@ Pure (unit-tested, no display):
 
 | file | what |
 |---|---|
-| `format.rs` | number/time formatting (`31.3G`, TIME+, uptime, clocks, cpu lists) |
+| `format.rs` | number/time formatting (`31.3G`, TIME+, clocks, cpu lists) |
 | `sys/procfs.rs` | parsers for every /proc and /sys file used |
 | `model.rs` | `ProcRow`, `SysFrame`, `Snapshot`, `Event`, `IoPrio` |
 | `history.rs` | the time machine: sys frames (24 h), 5-min rollups (7 d), per-process tiers (keyframe + delta encoded; 2 s × 1 h, 10 s × 24 h), metas, events, power samples (2 s × 1 h, 10 s / 30 s × 8 d), bucketing (`Window`, `sys_series`, `proc_series`, `rows_at`) |
@@ -78,9 +78,13 @@ lines/areas), `app/kit.rs` (small styled pieces).
 ## Loads
 
 `meters.rs` draws the parts 1 to 5 and 7 as columns of six rows; what the machine cannot tell
-is left out, a moment nobody measured (`meters::gone`) shows "—".
+is left out, a moment nobody measured (`Moment::gone`) shows "—". In the past the numbers are
+the mean of the cursor's bucket (`History::sys_over`), the same the curves draw. Each column
+knows its room in px: where it is short, lines, units and facts of the head give way (`RowFmt`,
+`fit_facts`), names and values stay whole.
 
-- Dies (`Machine::dies`) are the CPUs that share an L3 cache. A die has its temperature
+- Dies (`Machine::dies`) are the CPUs that share an L3 cache; the loads, the every-core rows of
+  the history and the Cores tab all go by them. A die has its temperature
   (`SysFrame::dtemp`) only when k10temp has as many `Tccd` sensors as there are dies.
 - `SysFrame::disk` is the busiest whole disk: the one under `/`, unless another is more than
   2 points busier. Its temperature is read every 10 s at most. How full each mount is, and its
@@ -92,8 +96,9 @@ is left out, a moment nobody measured (`meters::gone`) shows "—".
 ## History
 
 `app/charts.rs` draws the rows, the job lanes, the ticks and one layer over them all with the
-time cursor and the pointer handling; `AmApp::past_sentence` and `AmApp::gone` say what a past
-moment was like (`Blank::explain` for an empty list).
+time cursor and the pointer handling. `AmApp::past_sentence` says in the top line what a past
+moment was like, `Moment::gone` that nothing was measured then (`Blank::explain` for the empty
+list). `settings.every_core` turns the processor row into one line per core.
 
 - **Jobs.** An `Event` has an optional `end`: the last moment it was seen. While a job's root
   process lives (or memory is short) the sampler moves the end with every 2 s frame, and writes
@@ -146,6 +151,12 @@ lines, `kit::menu` places it under its button, a click anywhere else closes it.
 
 In a window up to 860 px the panel of the chosen process takes the list's place
 (`side_open`): a click on a row, Enter or a tab key opens it, Esc or its arrow closes it.
+
+Text of processes and files may hold line breaks, and GPUI panics on them when it shapes a
+single line: such text goes through `format::one_line`, as `kit::{mono, sans, clipped, fitted}` do.
+
+The chosen process stays chosen (`AmApp::sel`) at a moment of the past when it did not run: no
+row is marked, the panel says so, and it is there again when the cursor moves on.
 
 ## The panel of one process
 

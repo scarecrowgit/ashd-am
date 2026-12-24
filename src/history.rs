@@ -807,6 +807,18 @@ impl History {
         }
     }
 
+    /// The mean of what [`Self::sys_series`] puts into bucket `i`: the numbers of a moment are
+    /// the ones its curves show.
+    pub fn sys_over(&self, w: &Window, i: usize) -> Option<SysFrame> {
+        let (from, to) = (w.t_of(i) - w.step, w.t_of(i));
+        let part = |d: &VecDeque<SysFrame>| -> Vec<SysFrame> {
+            d.range(d.partition_point(|f| f.t < from)..).take_while(|f| f.t <= to + 1e-6).filter(|f| w.index(f.t) == Some(i)).cloned().collect()
+        };
+        let mut frames = if w.step >= ROLLUP_STEP { part(&self.rollup) } else { Vec::new() };
+        frames.extend(part(&self.sys));
+        (!frames.is_empty()).then(|| SysFrame::average(&frames, to))
+    }
+
     /// Which per-process tier covers `t` best.
     fn tier_for(&self, t: f64) -> &ProcTier {
         match self.fine.first_t() {
@@ -1066,8 +1078,13 @@ mod tests {
         // bucket 0 covers (0, 10]
         assert_eq!(s.cpu[0], 10.0);
         assert_eq!(s.cpu[9], 30.0);
+        // the numbers of a moment are those of its bucket
+        for i in 0..10 {
+            assert!((h.sys_over(&w, i).unwrap().cpu - s.cpu[i]).abs() < 1e-3);
+        }
         let w2 = Window { n: 10, step: 10.0, end: 300.0 };
         assert!(h.sys_series(&w2).cpu.iter().all(|v| v.is_nan()));
+        assert!(h.sys_over(&w2, 5).is_none());
     }
 
     fn row(key: Key, pid: u32, cpu: f32) -> ProcRow {

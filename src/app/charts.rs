@@ -263,13 +263,21 @@ fn battery_rows(app: &AmApp, m: &Moment, h: f32, t: &Theme) -> Vec<Row> {
         bridge(&mut v, (crate::history::HOLE / m.win.step) as usize);
         v
     };
-    let (level, draw, charge) = (hold(&ps.level), hold(&ps.draw), hold(&ps.charge));
+    let (mut level, mut draw, mut charge) = (hold(&ps.level), hold(&ps.draw), hold(&ps.charge));
     let p = m.power.as_ref();
     // in a hole wider than a bucket the nearest sample is not of this moment
     let known = m.live || at(&level, m.idx).is_finite();
     let p = p.filter(|_| known);
     let now = |series: &[f32], live: Option<f32>| if m.live { live.unwrap_or(f32::NAN) } else { at(series, m.idx) };
     let (w, into) = (now(&draw, p.and_then(|p| p.draw())), now(&charge, p.and_then(|p| p.charge_rate())));
+    // live, the newest bucket may still be empty: the lines reach the cursor all the same
+    if m.live {
+        for (v, x) in [(&mut level, p.map_or(f32::NAN, |p| p.level)), (&mut draw, w), (&mut charge, into)] {
+            if let Some(last) = v.last_mut().filter(|l| !l.is_finite()) {
+                *last = x;
+            }
+        }
+    }
     let who = match p.map(|p| (p.status, p.plugged())) {
         Some((BatStatus::Discharging, _)) => "on battery",
         Some((_, true)) => "on the charger",
@@ -277,7 +285,9 @@ fn battery_rows(app: &AmApp, m: &Moment, h: f32, t: &Theme) -> Vec<Row> {
     };
     let (draw_who, draw_own) = if w.is_finite() {
         match average_since_unplug(app, m.t) {
-            Some((avg, true)) => ("since unplugged", watts(avg)),
+            // no room for the longer words in a small window
+            Some((avg, true)) if !app.widths.mid => ("since unplugged", watts(avg)),
+            Some((avg, true)) => ("unplugged", watts(avg)),
             Some((avg, false)) => ("on average", watts(avg)),
             None => ("", String::new()),
         }

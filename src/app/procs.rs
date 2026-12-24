@@ -47,7 +47,7 @@ struct Ctx {
 }
 
 /// A table about disks: its curve and the order by it are disk traffic.
-fn is_disk_table(cols: &[ColId]) -> bool {
+pub fn is_disk_table(cols: &[ColId]) -> bool {
     !cols.contains(&ColId::Cpu) && [ColId::Rd, ColId::Wr, ColId::IoRate].iter().any(|c| cols.contains(c))
 }
 
@@ -177,8 +177,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
                 .when(on, |d| d.text_color(t.strong).child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(t.strong)))
                 .child(sc.name.clone())
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.s.screen = i;
-                    app.screens_changed(cx);
+                    app.show_table(i, cx);
                 }))
         })
         .collect();

@@ -229,6 +229,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         // the chosen one may have run at another moment
         let text = match app.sel.filter(|_| !m.rows.is_empty()) {
             Some(pid) => format!("{} did not run at this moment.", name_of(app, m, pid)),
+            None if m.gone.is_none() && !m.have_rows => "What ran at this moment was not recorded.".into(),
             None => "Nothing ran at this moment.".into(),
         };
         return frame.px(px(20.)).py(px(18.)).children(back).child(sentence(text, t.subtle)).into_any_element();
