@@ -510,6 +510,8 @@ pub struct Machine {
     pub phys_cores: usize,
     pub ncpu: usize,
     /// CPUs sharing cpu0's L3 ("ccd 0").
+    // panel: reads the dies itself (`inspect::topology`)
+    #[allow(dead_code)]
     pub ccd0: Vec<usize>,
     /// loads: the CPUs of each die (those that share an L3 cache), every CPU in exactly one.
     pub dies: Vec<Vec<usize>>,

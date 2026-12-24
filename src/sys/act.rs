@@ -2,10 +2,14 @@
 //! Each returns the shell equivalent for the toast. When the kernel says EPERM the caller
 //! can retry the same command through `pkexec` ([`pkexec`]).
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const SIGNALS: [&str; 31] = [
     "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP",
@@ -140,14 +144,156 @@ pub fn pkexec(cmd: &[String]) -> Result<(), String> {
     }
 }
 
-/// A running `strace -p PID -tt`: its lines arrive on a shared buffer.
-pub struct Strace {
-    pub pid: u32,
-    pub lines: Arc<Mutex<Vec<String>>>,
-    child: std::process::Child,
+/// What to ask strace for: times, how long each call took, every thread, short strings.
+fn strace_args(pid: u32) -> [String; 7] {
+    ["-p".into(), pid.to_string(), "-tt".into(), "-T".into(), "-f".into(), "-s".into(), "64".into()]
 }
 
+/// The command a trace runs, as the panel shows it.
+pub fn trace_command(pid: u32, privileged: bool) -> String {
+    format!("{}strace {}", if privileged { "pkexec " } else { "" }, strace_args(pid).join(" "))
+}
+
+/// One line of a trace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceLine {
+    /// `51:06.201`: minutes, seconds, milliseconds.
+    pub at: String,
+    /// The call without thread, time and duration.
+    pub text: String,
+    /// The line as strace wrote it.
+    pub raw: String,
+}
+
+/// What a line tells about the calls.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    line: TraceLine,
+    /// The call's name (`None` for signals and exits).
+    name: Option<String>,
+    /// A call begins on this line (not the second half of one).
+    starts: bool,
+    /// How long the call took; only on the line where it returns.
+    took: Option<f64>,
+}
+
+/// A line of `strace -tt -T -f`; `None` when it is strace itself talking.
+fn parse_trace_line(raw: &str) -> Option<Seen> {
+    let mut s = raw.trim_end();
+    if let Some(rest) = s.strip_prefix("[pid") {
+        s = rest.split_once(']')?.1.trim_start();
+    }
+    let (time, rest) = s.split_once(' ')?;
+    let digits = |c: &str, n: usize| c.len() == n && c.bytes().all(|b| b.is_ascii_digit());
+    let (hms, frac) = time.split_once('.')?;
+    let v: Vec<&str> = hms.split(':').collect();
+    if v.len() != 3 || !v.iter().all(|x| digits(x, 2)) || !digits(frac, 6) {
+        return None;
+    }
+    let at = format!("{}:{}.{}", v[1], v[2], &frac[..3]);
+    let mut text = rest.trim();
+    let mut took = None;
+    if let Some((head, t)) = text.strip_suffix('>').and_then(|h| h.rsplit_once('<'))
+        && let Ok(t) = t.parse::<f64>()
+    {
+        (text, took) = (head.trim_end(), Some(t));
+    }
+    let ident = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let (name, starts, text) = if let Some((n, tail)) = text.strip_prefix("<... ").and_then(|r| r.split_once(" resumed>")) {
+        (Some(n.to_string()), false, format!("{n}(…{tail}"))
+    } else {
+        let n = text.split_once('(').map(|x| x.0).filter(|n| ident(n));
+        (n.map(str::to_string), n.is_some(), text.replace("<unfinished ...>", "…"))
+    };
+    // strace lines the results up in a column
+    let text = match text.rsplit_once(" = ") {
+        Some((call, result)) => format!("{} = {result}", call.trim_end()),
+        None => text,
+    };
+    Some(Seen { line: TraceLine { at, text, raw: raw.to_string() }, name, starts, took })
+}
+
+/// Everything a trace has shown so far.
+pub struct TraceLog {
+    pub lines: VecDeque<TraceLine>,
+    pub calls: u64,
+    /// The kernel refused to attach.
+    pub denied: bool,
+    /// What strace (or pkexec) last said about itself.
+    pub said: String,
+    /// Seconds spent in each call, over all threads.
+    spent: HashMap<String, f64>,
+    /// (when, calls until then), a few times a second, for the rate.
+    marks: VecDeque<(Instant, u64)>,
+}
+
+/// Lines kept.
 pub const STRACE_KEEP: usize = 400;
+/// The rate is counted over the last seconds.
+const RATE_OVER: Duration = Duration::from_secs(3);
+
+impl TraceLog {
+    fn new(now: Instant) -> TraceLog {
+        TraceLog { lines: VecDeque::new(), calls: 0, denied: false, said: String::new(), spent: HashMap::new(), marks: VecDeque::from([(now, 0)]) }
+    }
+
+    fn push(&mut self, raw: &str, now: Instant) {
+        let Some(seen) = parse_trace_line(raw) else {
+            self.denied |= raw.contains("Operation not permitted");
+            if !raw.trim().is_empty() {
+                self.said = raw.trim().to_string();
+            }
+            return;
+        };
+        self.lines.push_back(seen.line);
+        if self.lines.len() > STRACE_KEEP {
+            self.lines.pop_front();
+        }
+        if let (Some(name), Some(took)) = (&seen.name, seen.took) {
+            *self.spent.entry(name.clone()).or_default() += took;
+        }
+        if seen.starts {
+            self.calls += 1;
+        }
+        if self.marks.back().is_none_or(|m| now.duration_since(m.0) >= Duration::from_millis(200)) {
+            self.marks.push_back((now, self.calls));
+            while self.marks.len() > 2 && now.duration_since(self.marks[1].0) > RATE_OVER {
+                self.marks.pop_front();
+            }
+        }
+    }
+
+    /// Calls a second over the last few seconds; `None` in the first moments.
+    pub fn rate(&self, now: Instant) -> Option<f64> {
+        let from = self.marks.iter().rev().find(|m| now.duration_since(m.0) >= RATE_OVER).or(self.marks.front())?;
+        let over = now.duration_since(from.0).as_secs_f64();
+        (over >= 0.8).then(|| (self.calls - from.1) as f64 / over)
+    }
+
+    /// The `n` calls that took the longest, each with its share (0…1) of the time spent in calls.
+    pub fn slowest(&self, n: usize) -> Vec<(String, f32)> {
+        let all: f64 = self.spent.values().sum();
+        if all <= 0.0 {
+            return Vec::new();
+        }
+        let mut v: Vec<(String, f32)> = self.spent.iter().map(|(k, t)| (k.clone(), (t / all) as f32)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(n);
+        v.retain(|x| x.1 >= 0.005);
+        v
+    }
+}
+
+/// A running strace: what it writes arrives in a shared log.
+pub struct Strace {
+    pub pid: u32,
+    pub privileged: bool,
+    pub log: Arc<Mutex<TraceLog>>,
+    /// The reader lets go of the pipe: a strace run by root cannot be signalled by us, but it
+    /// ends when nobody reads it any more.
+    let_go: Arc<AtomicBool>,
+    child: Option<Child>,
+}
 
 impl Strace {
     /// `privileged` runs it through pkexec (ptrace of non-children needs CAP_SYS_PTRACE
@@ -162,52 +308,72 @@ impl Strace {
         } else {
             Command::new(strace)
         };
-        cmd.args(["-tt", "-f", "-s", "64", "-p", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("strace: {e}"))?;
-        let stderr = child.stderr.take().ok_or("no stderr")?;
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let buf = lines.clone();
+        cmd.args(strace_args(pid)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        // SAFETY: prctl(PR_SET_PDEATHSIG) is async-signal-safe and touches no memory: the
+        // trace ends with the app, however the app ends.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT as libc::c_ulong);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{} is not installed.", if privileged { "pkexec" } else { "strace" }),
+            _ => format!("strace did not start: {e}."),
+        })?;
+        let stderr = child.stderr.take().ok_or("strace did not start.")?;
+        let log = Arc::new(Mutex::new(TraceLog::new(Instant::now())));
+        let let_go = Arc::new(AtomicBool::new(false));
+        let (buf, stop) = (log.clone(), let_go.clone());
         std::thread::Builder::new()
             .name("strace".into())
             .spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if let Ok(mut b) = buf.lock() {
-                        b.push(line);
-                        let excess = b.len().saturating_sub(STRACE_KEEP);
-                        if excess > 0 {
-                            b.drain(..excess);
-                        }
+                        b.push(&line, Instant::now());
                     }
                     let _ = notify.send(());
                 }
                 let _ = notify.send(());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Strace { pid, lines, child })
+        Ok(Strace { pid, privileged, log, let_go, child: Some(child) })
     }
 
     pub fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
     pub fn detach(&mut self) {
-        // SIGINT makes strace detach cleanly from the tracee.
-        // SAFETY: kill has no memory arguments.
-        unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
-        let _ = self.child.try_wait();
+        self.let_go.store(true, Ordering::Relaxed);
+        if self.running()
+            && let Some(c) = &self.child
+        {
+            // SIGINT makes strace detach cleanly from the tracee.
+            // SAFETY: kill has no memory arguments; the child is not reaped yet.
+            unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGINT) };
+        }
     }
 }
 
 impl Drop for Strace {
     fn drop(&mut self) {
-        if self.running() {
-            self.detach();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            if self.running() {
-                let _ = self.child.kill();
+        self.detach();
+        let Some(mut child) = self.child.take() else { return };
+        // reap it off the UI thread, and insist when it does not listen
+        let _ = std::thread::Builder::new().name("strace-end".into()).spawn(move || {
+            for _ in 0..50 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-        }
-        let _ = self.child.try_wait();
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -235,5 +401,46 @@ mod tests {
         }
         // our own process: lowering priority (raising nice) is always allowed
         assert_eq!(renice(std::process::id(), 0), Outcome::Done);
+    }
+
+    #[test]
+    fn trace_lines() {
+        let s = parse_trace_line(r#"[pid  4821] 15:51:06.214321 read(24, "x = 1", 4096)      = 512 <0.000040>"#).unwrap();
+        assert_eq!((s.line.at.as_str(), s.line.text.as_str()), ("51:06.214", r#"read(24, "x = 1", 4096) = 512"#));
+        assert_eq!((s.name.as_deref(), s.starts, s.took), (Some("read"), true, Some(0.000040)));
+        // one call on two lines: counted where it starts, timed where it returns
+        let a = parse_trace_line("15:51:06.200000 futex(0x7f1c, FUTEX_WAIT, 2 <unfinished ...>").unwrap();
+        assert_eq!((a.name.as_deref(), a.starts, a.took), (Some("futex"), true, None));
+        assert_eq!(a.line.text, "futex(0x7f1c, FUTEX_WAIT, 2 …");
+        let b = parse_trace_line("15:51:06.300000 <... futex resumed>)      = 0 <0.100000>").unwrap();
+        assert_eq!((b.name.as_deref(), b.starts, b.took), (Some("futex"), false, Some(0.1)));
+        assert_eq!(b.line.text, "futex(…) = 0");
+        // not calls
+        let e = parse_trace_line("15:51:06.300000 +++ exited with 0 +++").unwrap();
+        assert_eq!((e.name, e.starts), (None, false));
+        assert_eq!(parse_trace_line("strace: Process 4821 attached"), None);
+        assert_eq!(parse_trace_line("strace: attach: ptrace(PTRACE_SEIZE, 1): Operation not permitted"), None);
+    }
+
+    #[test]
+    fn trace_log_counts_and_times() {
+        let t0 = Instant::now();
+        let mut l = TraceLog::new(t0);
+        for i in 0..40u64 {
+            let now = t0 + Duration::from_millis(i * 100);
+            l.push("10:00:00.000000 read(3, \"\", 1) = 0 <0.030000>", now);
+            l.push("10:00:00.000000 futex(0x1, FUTEX_WAIT) = 0 <0.010000>", now);
+        }
+        assert_eq!(l.calls, 80);
+        let r = l.rate(t0 + Duration::from_millis(3900)).unwrap();
+        assert!((18.0..22.0).contains(&r), "{r}");
+        // nothing more: the rate falls
+        assert!(l.rate(t0 + Duration::from_secs(60)).unwrap() < 0.1);
+        let top = l.slowest(4);
+        assert_eq!(top[0].0, "read");
+        assert!((top[0].1 - 0.75).abs() < 0.001 && (top[1].1 - 0.25).abs() < 0.001);
+        l.push("strace: attach: ptrace(PTRACE_SEIZE, 1): Operation not permitted", t0);
+        assert!(l.denied);
+        assert_eq!(trace_command(7, true), "pkexec strace -p 7 -tt -T -f -s 64");
     }
 }
