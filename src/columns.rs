@@ -110,9 +110,27 @@ impl ColId {
         ColDef { header, width, right }
     }
 
-    /// Its name in words, for the order button.
+    /// Its name in words, for the order button: the menu's for those it lists.
     pub fn word(self) -> &'static str {
-        ORDERS.iter().find(|(c, _, _)| *c == self).map(|(_, w, _)| *w).unwrap_or(self.def().header)
+        match self {
+            ColId::Ppid => "Parent",
+            ColId::Pri => "Priority",
+            ColId::Ni => "Nice",
+            ColId::Virt => "Virtual memory",
+            // the menu orders by the same number
+            ColId::Res => "Memory",
+            ColId::Shr => "Shared memory",
+            ColId::S => "State",
+            ColId::Graph => "Curve",
+            ColId::Net => "Network",
+            ColId::Iop => "Disk class",
+            ColId::Rd => "Reading",
+            ColId::Wr => "Writing",
+            ColId::IoRead => "Read in all",
+            ColId::IoWrite => "Written in all",
+            ColId::IoWait => "Waiting for the disk",
+            c => ORDERS.iter().find(|o| o.0 == c).map_or("", |o| o.1),
+        }
     }
 }
 
@@ -295,6 +313,15 @@ mod tests {
         let mut all = ColId::ALL.to_vec();
         normalize(&mut all);
         assert_eq!(fit(&all, 10.), [Cmd]);
+    }
+
+    #[test]
+    fn every_order_has_a_name_in_words() {
+        for c in ColId::ALL {
+            let w = c.word();
+            assert!(!w.is_empty() && (w == "PID" || w[1..] == w[1..].to_lowercase()), "{c:?}: {w}");
+        }
+        assert!(ORDERS.iter().all(|o| o.0.word() == o.1));
     }
 
     #[test]

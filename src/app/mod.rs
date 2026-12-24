@@ -139,6 +139,10 @@ fn line_from(sel: Option<usize>, gone: Option<usize>, d: isize) -> isize {
     }
 }
 
+/// The highlight of an open dropdown while it is on no line (what is set is not in the menu):
+/// one step from here is the first line.
+const NOWHERE: usize = usize::MAX;
+
 /// (window, history version, keys, series)
 type PSeriesCache = (TimeWindow, u64, Vec<Key>, Arc<HashMap<Key, ProcSeries>>);
 
@@ -751,7 +755,7 @@ impl AmApp {
             }
             Action::SortMenu => {
                 self.side_open = false;
-                self.mi = ORDERS.iter().position(|o| o.0 == self.s.sort).unwrap_or(0);
+                self.mi = ORDERS.iter().position(|o| o.0 == self.s.sort).unwrap_or(NOWHERE);
                 self.open_modal(Modal::Sort);
             }
             Action::Battery => {
@@ -766,7 +770,7 @@ impl AmApp {
                 self.open_modal(Modal::User);
             }
             Action::LayoutMenu => {
-                self.mi = self.s.layout().unwrap_or(0);
+                self.mi = self.s.layout().unwrap_or(NOWHERE);
                 self.open_modal(Modal::Layout);
             }
             Action::Layout(i) => self.set_layout(i, cx),
@@ -907,6 +911,7 @@ impl AmApp {
                 _ => {}
             },
             Action::ModalPick => match self.modal {
+                Some(menu) if menu.is_menu() && self.mi == NOWHERE => self.modal = None,
                 Some(Modal::Kill) => self.send_signal(cx),
                 Some(Modal::User) => {
                     let list = self.user_list(m);
