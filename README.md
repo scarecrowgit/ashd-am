@@ -10,11 +10,12 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   from sysfs), and on a laptop the battery (level, draw from the battery or charge rate, time
   left or to full at the 5-minute average, the CPU package's share from RAPL when the
   `ashd-power` helper writes it; it takes the gpu box's place when there is no amdgpu)
-- history charts for cpu, memory, gpu, network and disk with the selected process overlaid
-  and an event lane (jobs you started, memory pressure, OOM kills, resume from suspend); on a
-  laptop also battery level and power (draw / charge rate, time on the charger tinted, suspends
-  and unrecorded stretches bridged by a dashed line, never an invented draw) and lane marks
-  for charger plugged in / unplugged, 20 % and 10 %, and each suspend with its drain
+- history of the processor, memory, network, graphics and disks, a colour each, with the
+  selected process in white, or every core over time (`g`, or a click on "Processor"); hover
+  shows a moment, click pins it, drag moves it. Under it the jobs you started, each a line from
+  its beginning to its end, when memory was short, what the kernel stopped, and when the
+  machine was off, asleep or simply not measured. On a laptop also the battery's level and
+  draw (on the charger: what goes into the battery); the lines break where nothing was measured
 - battery view (`b`): usage today, yesterday, each of the last 7 days, since unplugged and
   since the last full charge — screen on, awake with the screen off, asleep, on battery, on
   the charger, Wh and % spent, average draw with the screen on, drain while asleep, Wh charged

@@ -19,6 +19,7 @@ Test seams (read once at start; for development on a machine without a battery):
 | `ASHD_AM_POWER_SUPPLY_ROOT` | `/sys/class/power_supply` | a directory of fake supplies with the same files (`type`, `status`, `capacity`, `energy_*` or `charge_*`, `power_now` or `current_now`, `voltage_now`, `cycle_count`, `online`) |
 | `ASHD_AM_RAPL` | `/run/ashd-power/rapl.json` | `{"t_ms":…,"package_w":…,"cores_w":…,"gpu_w":…,"psys_w":…\|null}`; stale after 15 s |
 | `ASHD_AM_DRM_ROOT` | `/sys/class/drm` | connectors `cardN-eDP-1/dpms` (`On` / `Off`) |
+| `ASHD_AM_BOOTS` | `journalctl --list-boots --output=json` | a file with that output |
 
 ## Threads and data flow
 
@@ -65,6 +66,22 @@ GPUI: `app/mod.rs` (`AmApp`: state, `Moment` = what is on screen, action handlin
 `app/{top,meters,charts,procs,detail,overlays,battery}.rs` (regions; `battery.rs` is the
 `B` view), `app/paint.rs` (canvas
 lines/areas), `app/kit.rs` (small styled pieces).
+
+## History
+
+`app/charts.rs` draws the rows, the job lanes, the ticks and one layer over them all with the
+time cursor and the pointer handling; `AmApp::past_sentence` and `AmApp::gone` say what a past
+moment was like (`Blank::explain` for an empty list).
+
+- **Jobs.** An `Event` has an optional `end`: the last moment it was seen. While a job's root
+  process lives (or memory is short) the sampler moves the end with every 2 s frame, and writes
+  the event to `events.jsonl` again once a minute and when it is over; `merge_events` keeps the
+  latest end of each. Events from older stores have none and are short marks. An app started
+  again takes a job up only if the store knows it.
+- **Stretches without frames** (`History::blanks`, holes over 90 s): *off* between two boots of
+  the journal (read once, on its own thread), *asleep* from the suspend clock while the app
+  runs or from the power samples, everything else *not measured*: the app was closed, so
+  nothing is claimed about the machine. Holes up to 90 s hold the last value.
 
 ## Battery
 

@@ -191,7 +191,7 @@ pub fn event_words(e: &Event) -> String {
             let who = e.text.strip_prefix("OOM killer: ").map(|s| s.split(" (pid").next().unwrap_or(s)).unwrap_or("a process");
             format!("the kernel stopped {who}")
         }
-        _ => e.text.replace(" · ", ", "),
+        _ => e.text.trim_start_matches("charger ").replace(" · ", ", "),
     }
 }
 
@@ -1225,6 +1225,7 @@ mod tests {
         assert_eq!(w(EventKind::Err, "OOM killer: cc1plus (pid 77)"), "the kernel stopped cc1plus");
         assert_eq!(w(EventKind::Err, "OOM killer"), "the kernel stopped a process");
         assert_eq!(w(EventKind::Info, "unplugged · 47%"), "unplugged, 47%");
+        assert_eq!(w(EventKind::Info, "charger plugged in · 20%"), "plugged in, 20%");
     }
 
     #[test]

@@ -166,7 +166,7 @@ fn load_rows(app: &mut AmApp, m: &Moment, gone: bool, h: f32, t: &Theme) -> Vec<
         let key = if r.kind == Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid).map(|x| x.key).unwrap_or(0) } else { r.key };
         app.proc_series(&m.win, &[key]).get(&key).cloned()
     });
-    let who = sel.as_ref().map(|r| r.name.to_string()).unwrap_or_default();
+    let who = sel.as_ref().map(|r| r.name.replace(char::is_control, " ")).unwrap_or_default();
     let own = |v: Option<String>| v.unwrap_or_default();
     let ifaces = m.snap.as_ref().map(|s| s.ifaces.as_slice()).unwrap_or_default();
     let iface = if ifaces.is_empty() { "" } else { ifaces[app.iface % ifaces.len()].name.as_str() };
@@ -433,6 +433,9 @@ fn frac_of(w: &TimeWindow, t: f64) -> f32 {
     ((t - w.t_of(0)) / w.step / (w.n.max(2) - 1) as f64) as f32
 }
 
+/// The rank of a stretch nobody measured, the least of the news.
+const UNMEASURED: u8 = 6;
+
 fn spans(events: &[Event], blanks: &[Blank], w: &TimeWindow, now: f64, cursor: Option<f64>, host: &str, min_w: f32) -> Vec<Span> {
     // (from, to, name, kind, goes on)
     let mut runs: Vec<(f64, f64, String, EventKind)> = Vec::new();
@@ -478,7 +481,7 @@ fn spans(events: &[Event], blanks: &[Blank], w: &TimeWindow, now: f64, cursor: O
             BlankKind::Asleep => "asleep".into(),
             BlankKind::Unmeasured => "not measured".into(),
         };
-        out.push(Span { x0, x1: x1.max(x0 + min_w), name, on: cursor.is_some_and(|t| b.t0 <= t && b.t1 > t - w.step), blank: true, rank: 3 });
+        out.push(Span { x0, x1: x1.max(x0 + min_w), name, on: cursor.is_some_and(|t| b.t0 <= t && b.t1 > t - w.step), blank: true, rank: if b.kind == BlankKind::Unmeasured { UNMEASURED } else { 3 } });
     }
     out
 }
@@ -578,10 +581,20 @@ pub fn render(app: &mut AmApp, m: &Moment, window: &mut Window, cx: &mut Context
     }
     let host = m.snap.as_ref().map(|s| s.machine.host.clone()).unwrap_or_default();
     let lanes = if matches!(app.s.range, RangeKind::M5 | RangeKind::H1) { 2 } else { 3 };
-    let spans = spans(&events, &app.blanks(m), &m.win, m.now, (!m.live).then_some(m.t), &host, 2.0 / width);
-    let widths: Vec<f32> = spans.iter().map(|s| (text_w(window, &s.name, &t.font_sans, 12.) + 12.) / width).collect();
+    let mut spans = spans(&events, &app.blanks(m), &m.win, m.now, (!m.live).then_some(m.t), &host, 2.0 / width);
+    let mut widths: Vec<f32> = spans.iter().map(|s| (text_w(window, &s.name, &t.font_sans, 12.) + 12.) / width).collect();
+    // the monitor is closed often: only a line long enough to carry the words says so
+    for (s, w) in spans.iter_mut().zip(&mut widths) {
+        if s.rank == UNMEASURED && *w > s.x1 - s.x0 {
+            s.name.clear();
+            *w = 0.;
+        }
+    }
     let places = place(&spans, &widths, lanes);
-    let jobs = div().relative().h(px(lanes as f32 * LANE_H + 2.)).ml(px(label_w)).children(spans.into_iter().zip(places).flat_map(|(s, p)| {
+    // a line whose name has no room lies under those that have one
+    let mut placed: Vec<(Span, Place)> = spans.into_iter().zip(places).collect();
+    placed.sort_by_key(|(_, p)| p.lane.is_some());
+    let jobs = div().relative().h(px(lanes as f32 * LANE_H + 2.)).ml(px(label_w)).children(placed.into_iter().flat_map(|(s, p)| {
         let y = p.lane.unwrap_or(0) as f32 * LANE_H;
         let line = if s.blank {
             t.line_2
