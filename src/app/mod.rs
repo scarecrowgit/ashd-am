@@ -5,11 +5,14 @@
 mod battery;
 mod charts;
 mod detail;
+mod keys;
 mod kit;
 mod meters;
 mod overlays;
 mod paint;
 mod procs;
+mod setup;
+mod signal;
 mod top;
 
 use std::cell::Cell;
@@ -101,6 +104,14 @@ pub struct AmApp {
     sig_buf: String,
     pub setup_tab: usize,
     pub setup_screen: usize,
+    /// (dialogs) What the open signal dialog is about.
+    pub stop: signal::Stop,
+    /// (dialogs) Setup: the control the arrows are on (`None`: on the page names), the open
+    /// theme menu, the page's scroll and whether to bring the control into view.
+    pub setup_at: Option<setup::Ctl>,
+    pub setup_menu: bool,
+    pub setup_scroll: gpui::ScrollHandle,
+    pub setup_reveal: Rc<Cell<bool>>,
     pub dtab: DetailTab,
     /// Narrow windows only: the panel of the chosen process is open over the list.
     pub side_open: bool,
@@ -138,6 +149,10 @@ pub struct AmApp {
 impl AmApp {
     pub fn new(theme_forced: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = Settings::load();
+        // (dialogs) a theme picked in Setup, unless the command line names one
+        if let Some(name) = s.own_theme().filter(|_| !theme_forced) {
+            cx.set_global(Theme::resolved(name, cx));
+        }
         let hist = Arc::new(RwLock::new(History::new()));
         let (tx, rx) = smol::channel::bounded::<Arc<Snapshot>>(2);
         let cmd = sampler::spawn(hist.clone(), Some(tx), Duration::from_millis(s.interval_ms));
@@ -210,6 +225,11 @@ impl AmApp {
             sig_buf: String::new(),
             setup_tab: 0,
             setup_screen: 0,
+            stop: signal::Stop::default(),
+            setup_at: None,
+            setup_menu: false,
+            setup_scroll: gpui::ScrollHandle::new(),
+            setup_reveal: Rc::new(Cell::new(false)),
             dtab: DetailTab::Info,
             side_open: false,
             iface: 0,
@@ -277,7 +297,7 @@ impl AmApp {
     }
 
     fn check_theme(&mut self, cx: &mut Context<Self>) {
-        if self.theme_forced {
+        if self.theme_forced || self.s.own_theme().is_some() {
             return;
         }
         let path = theme::state_file();
@@ -619,9 +639,7 @@ impl AmApp {
                 self.open_modal(Modal::Layout);
             }
             Action::Kill => {
-                self.sig = 15;
-                self.sig_buf.clear();
-                self.open_modal(Modal::Kill);
+                self.open_stop(m);
             }
             Action::Quit => cx.quit(),
             Action::ToggleTree => self.toggle_display("tree", cx),
@@ -726,6 +744,8 @@ impl AmApp {
                 self.finding = false;
                 self.reveal = true;
             }
+            // (dialogs) Esc closes the theme menu before the dialog
+            Action::Close if self.modal == Some(Modal::Setup) && self.setup_menu => self.setup_menu = false,
             Action::Close => self.modal = None,
             Action::ModalMove(d) => match self.modal {
                 Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
@@ -735,7 +755,7 @@ impl AmApp {
                 _ => {}
             },
             Action::ModalPick => match self.modal {
-                Some(Modal::Kill) => self.send_signal(m, self.sig, cx),
+                Some(Modal::Kill) => self.send_signal(cx),
                 Some(Modal::User) => {
                     let list = self.user_list(m);
                     self.user = list.get(self.mi).and_then(|u| u.0);
@@ -763,13 +783,20 @@ impl AmApp {
                     self.sig = s;
                 }
             }
-            Action::SetupTab(d) => self.setup_tab = (self.setup_tab as i32 + d).rem_euclid(4) as usize,
+            Action::SetupTab(d) => self.setup_page(d),
+            // (dialogs)
+            Action::SigPlain(d) => {
+                self.sig_buf.clear();
+                self.sig = signal::plain_step(self.sig, d);
+            }
+            Action::SigDeep => self.stop.deep = self.stop.has_kids() && !self.stop.deep,
+            a @ (Action::SetupMove(..) | Action::SetupShift(_) | Action::SetupPress) => self.setup_key(a, window, cx),
         }
-        let _ = window;
     }
 
     fn open_modal(&mut self, m: Modal) {
         self.finding = false;
+        (self.setup_at, self.setup_menu) = (None, false);
         self.modal = Some(m);
     }
 
@@ -900,45 +927,6 @@ impl AmApp {
             self.finish(what, Outcome::Denied(cmd), cx);
         } else {
             self.finish(what, last, cx);
-        }
-    }
-
-    pub fn send_signal(&mut self, m: &Moment, sig: i32, cx: &mut Context<Self>) {
-        let ts = self.targets(m);
-        let name = act::signal_name(sig);
-        let mut ok = Vec::new();
-        let mut gone = Vec::new();
-        let mut kernel = false;
-        let mut denied = Vec::new();
-        for pid in &ts {
-            if m.rows.iter().any(|r| r.pid == *pid && r.kind == Kind::Kernel) {
-                kernel = true;
-                continue;
-            }
-            match act::kill(*pid, sig) {
-                Outcome::Done => ok.push(pid.to_string()),
-                Outcome::Gone => gone.push(pid.to_string()),
-                Outcome::Denied(_) => denied.push(pid.to_string()),
-                Outcome::Failed(e) => self.toast(format!("kill {pid}: {e}")),
-            }
-        }
-        self.modal = None;
-        self.tags.clear();
-        self.go_live();
-        if !denied.is_empty() {
-            let mut cmd = vec!["kill".to_string(), format!("-{name}")];
-            cmd.extend(denied.iter().cloned());
-            self.finish(format!("kill -{name} {}", denied.join(" ")), Outcome::Denied(cmd), cx);
-        } else if !gone.is_empty() {
-            self.toast(format!(
-                "no such process: {}{}",
-                gone.join(", "),
-                if ok.is_empty() { String::new() } else { format!(" · sent SIG{name} to {}", ok.join(", ")) }
-            ));
-        } else if kernel && ok.is_empty() {
-            self.toast("kernel threads ignore signals".into());
-        } else if !ok.is_empty() {
-            self.toast(format!("kill -{name} {}", ok.join(" ")));
         }
     }
 

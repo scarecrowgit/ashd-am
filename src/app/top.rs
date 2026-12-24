@@ -13,15 +13,15 @@ use crate::theme::{Theme, theme};
 pub const HEIGHT: f32 = 56.;
 
 /// One part of the window: its key, name, colour, whether it is shown.
-struct Part {
-    key: &'static str,
-    name: &'static str,
-    color: Hsla,
-    on: bool,
-    part: Box_,
+pub(super) struct Part {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub color: Hsla,
+    pub on: bool,
+    pub part: Box_,
 }
 
-fn parts(app: &AmApp, t: &Theme) -> Vec<Part> {
+pub(super) fn parts(app: &AmApp, t: &Theme) -> Vec<Part> {
     let b = app.s.boxes;
     let p = |key, name, color, on, part| Part { key, name, color, on, part };
     let mut v = vec![
