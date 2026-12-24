@@ -23,8 +23,8 @@ const NONE: &str = "—";
 
 /// Nothing was measured at the moment on screen (the machine was off or asleep, or nothing
 /// recorded).
-pub fn gone(m: &Moment) -> bool {
-    m.frame.t == 0.0 || (!m.live && (m.frame.t - m.t).abs() > m.win.step.max(30.0))
+fn gone(m: &Moment) -> bool {
+    m.frame.t == 0.0 || m.gone.is_some()
 }
 
 pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {

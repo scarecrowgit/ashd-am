@@ -334,20 +334,25 @@ fn header(app: &AmApp, cols: &[ColId], disk_curve: bool, cx: &mut Context<AmApp>
 }
 
 /// What an empty list says.
-fn nothing(app: &AmApp, m: &Moment, filter: &Filter) -> Option<(String, &'static str)> {
-    if !m.have_rows && m.now - m.t < 86400. {
-        Some(("No processes at this moment".into(), "Nothing was recording them then."))
-    } else if !m.have_rows {
-        Some(("No processes this far back".into(), "They are kept for 24 hours, the loads for 7 days."))
-    } else if m.snap.is_none() || !m.vis.is_empty() {
-        None
-    } else if matches!(filter, Filter::Bad) {
-        Some(("This pattern is not complete".into(), "Esc clears the search. Without the ! it looks for the text as it is."))
-    } else if !app.filter.is_empty() {
-        Some((format!("No process matches {}", app.filter.trim()), "Esc clears the search. Start with ! to search by pattern."))
-    } else {
-        Some(("Nothing to show".into(), "The switches over the list hide every process."))
+fn nothing(app: &AmApp, m: &Moment, filter: &Filter) -> Option<(String, String)> {
+    if let Some(b) = m.gone.filter(|_| m.vis.is_empty()) {
+        let (title, text) = b.explain();
+        return Some((title.into(), text));
     }
+    let (title, text) = if !m.have_rows && m.now - m.t < 86400. {
+        ("No processes at this moment".into(), "Nothing was recording them then.")
+    } else if !m.have_rows {
+        ("No processes this far back".into(), "They are kept for 24 hours, the loads for 7 days.")
+    } else if m.snap.is_none() || !m.vis.is_empty() {
+        return None;
+    } else if matches!(filter, Filter::Bad) {
+        ("This pattern is not complete".into(), "Esc clears the search. Without the ! it looks for the text as it is.")
+    } else if !app.filter.is_empty() {
+        (format!("No process matches {}", app.filter.trim()), "Esc clears the search. Start with ! to search by pattern.")
+    } else {
+        ("Nothing to show".into(), "The switches over the list hide every process.")
+    };
+    Some((title, text.to_string()))
 }
 
 fn row(app: &AmApp, m: &Moment, j: usize, cols: &[ColId], row_h: f32, c: &Ctx, cx: &mut Context<AmApp>) -> AnyElement {

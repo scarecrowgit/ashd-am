@@ -22,18 +22,6 @@ pub fn bytes(b: f64) -> String {
     gib(b / 1_073_741_824.0)
 }
 
-/// A rate or small quantity with 2–3 significant digits: `123`, `12.3`, `1.23`.
-pub fn rate(x: f64) -> String {
-    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
-    if x >= 100.0 {
-        format!("{}", x.round() as i64)
-    } else if x >= 10.0 {
-        format!("{:.1}", x)
-    } else {
-        format!("{:.2}", x)
-    }
-}
-
 /// Processor time: `1:12:40`.
 pub fn cputime(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
@@ -282,10 +270,6 @@ mod tests {
 
     #[test]
     fn rate_digits() {
-        assert_eq!(rate(123.4), "123");
-        assert_eq!(rate(12.34), "12.3");
-        assert_eq!(rate(1.234), "1.23");
-        assert_eq!(rate(f64::NAN), "0.00");
     }
 
     #[test]

@@ -53,8 +53,9 @@ impl AmApp {
         }
     }
 
-    /// Nothing was measured at the moment under the cursor: since when, until when, why.
-    pub fn gone(&self, m: &Moment) -> Option<Blank> {
+    /// Nothing was measured at the moment under the cursor: since when, until when, why. For
+    /// `Moment::gone`.
+    pub(super) fn find_gone(&self, m: &Moment) -> Option<Blank> {
         if m.live || m.series.cpu.get(m.idx).is_none_or(|v| v.is_finite()) {
             return None;
         }
@@ -67,10 +68,9 @@ impl AmApp {
 
     /// The sentence of the top line about a past moment: "35 min ago, cargo test was running,
     /// memory was short"; "4 d 21 h ago, forge was off".
-    #[allow(dead_code)] // for the top line, which another part owns
     pub fn past_sentence(&self, m: &Moment) -> String {
         let ago = format!("{} ago", format::span((m.now - m.t).max(0.0)));
-        if let Some(b) = self.gone(m) {
+        if let Some(b) = m.gone {
             let host = m.snap.as_ref().map(|s| s.machine.host.as_str()).unwrap_or("it");
             return format!("{ago}, {}", b.words(host));
         }
@@ -80,7 +80,6 @@ impl AmApp {
 }
 
 /// What went on between `from` and `to`, to follow "35 min ago".
-#[allow(dead_code)]
 fn went_on(events: &[Event], from: f64, to: f64, span: f64) -> String {
     let overlap = |e: &Event| event_t(e).min(to) - e.t.max(from);
     let then = || events.iter().filter(|e| overlap(e) >= 0.0);
@@ -197,8 +196,10 @@ fn load_rows(app: &mut AmApp, m: &Moment, gone: bool, h: f32, t: &Theme) -> Vec<
     let mem_max = m.snap.as_ref().map(|s| s.frame.mtot).unwrap_or(0.0).max(paint::max_of(&mem, 1.0));
     // a graphics card nobody can read has no row
     let has_gpu = gpu.iter().any(|v| v.is_finite()) || m.snap.as_ref().is_some_and(|s| s.frame.gpu.is_some());
-    let cores = app.s.every_core.then(|| s.cores.iter().map(|c| series(Some(c), f32::NAN)).collect::<Vec<_>>());
-    let map_h = paint::cores_height(if m.pseries.is_some() { 57. } else { 73. }, s.cores.len());
+    // die by die, like the cores in the loads
+    let order = m.snap.as_ref().map(|s| s.machine.dies.concat()).unwrap_or_default();
+    let cores = app.s.every_core.then(|| order.iter().filter_map(|c| s.cores.get(*c)).map(|c| series(Some(c), f32::NAN)).collect::<Vec<_>>());
+    let map_h = paint::cores_height(if m.pseries.is_some() { 57. } else { 73. }, order.len());
 
     let row = |name, value, own, color, total, mine, max| Row { name, value, who: who.clone(), own, color, total, second: None, mine, max, h, cores: None };
     let mut rows = vec![
@@ -521,8 +522,9 @@ fn ticks(w: &TimeWindow, range: RangeKind) -> Vec<(f32, String)> {
 // ── the block ─────────────────────────────────────────────────────────────
 
 fn text_w(window: &Window, text: &str, family: &gpui::SharedString, size: f32) -> f32 {
+    let text = format::one_line(text).into_owned();
     let run = TextRun { len: text.len(), font: font(family.clone()), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-    f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
+    f32::from(window.text_system().shape_line(text.into(), px(size), &[run], None).width)
 }
 
 /// The moment a pointer at `f` of the width means; `None` for now.
@@ -534,7 +536,7 @@ fn pointed(w: &TimeWindow, f: f32) -> Option<f64> {
 pub fn render(app: &mut AmApp, m: &Moment, window: &mut Window, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let (idx, frac) = (m.idx, m.frac());
-    let gone = app.gone(m);
+    let gone = m.gone;
     let battery = m.pseries.is_some();
     let row_h = if battery {
         34.
@@ -612,7 +614,7 @@ pub fn render(app: &mut AmApp, m: &Moment, window: &mut Window, cx: &mut Context
         };
         let bar = div().absolute().top(px(y + 16.)).h(px(1.)).left(relative(s.x0)).w(relative(s.x1 - s.x0)).bg(line);
         let name = p.lane.map(|_| {
-            let name = div().absolute().top(px(y)).text_size(px(12.)).line_height(px(15.)).whitespace_nowrap().text_color(ink).child(s.name);
+            let name = div().absolute().top(px(y)).text_size(px(12.)).line_height(px(15.)).whitespace_nowrap().text_color(ink).child(format::one_line(&s.name).into_owned());
             if p.right { name.right_0() } else { name.left(relative(s.x0)) }
         });
         std::iter::once(bar).chain(name)

@@ -127,20 +127,8 @@ pub struct Theme {
     pub subtle: Hsla,
     /// Processor, memory, network, graphics, disks. Colour is always a load, never a state.
     pub prism: [Hsla; 5],
-    /// The mock's #7A776F: tree lines, total lines on the charts, "nice".
-    pub ctx: Hsla,
-    /// The mock's #4A4842: "irq"/"cache" segments.
-    pub dim: Hsla,
-    /// The mock's #22221E: area under the history charts.
-    #[allow(dead_code)] // history: its charts were the last to use it
-    pub area: Hsla,
     pub accent: Hsla,
     pub on_accent: Hsla,
-    pub ok: Hsla,
-    pub warn: Hsla,
-    pub err: Hsla,
-    #[allow(dead_code)] // history: its charts were the last to use it
-    pub info: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
 }
@@ -173,15 +161,8 @@ impl Theme {
             fg_muted: c(p.fg_muted),
             subtle: c(p.subtle),
             prism: p.prism.map(c),
-            ctx: c(mix(p.fg_muted, p.bg, 0.2)),
-            dim: c(mix(p.line, p.fg_muted, 0.3)),
-            area: c(mix(p.surface, p.line, 0.6)),
             accent: c(p.accent),
             on_accent: c(p.on_accent),
-            ok: c(p.ok),
-            warn: c(p.warn),
-            err: c(p.err),
-            info: c(p.info),
             font_sans: p.sans.into(),
             font_mono: p.mono.into(),
         }

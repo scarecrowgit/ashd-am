@@ -174,6 +174,18 @@ mod tests {
         d
     }
 
+    /// Another test may be starting a program: until that has run `exec` it holds a copy of
+    /// every open file, and with it the lock.
+    fn soon(f: impl Fn() -> bool) -> bool {
+        (0..100).any(|_| {
+            let ok = f();
+            if !ok {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            ok
+        })
+    }
+
     #[test]
     fn append_load_trim_and_lock() {
         let d = tmpdir("store");
@@ -193,7 +205,7 @@ mod tests {
         assert_eq!(a.len(), 9);
         assert_eq!((b.len(), c.len()), (1, 1));
         drop(s);
-        assert!(Store::open(&d).is_some(), "lock released on drop");
+        assert!(soon(|| Store::open(&d).is_some()), "lock released on drop");
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -245,7 +257,7 @@ mod tests {
         p.trim(POWER_SPAN + 5.5);
         assert_eq!(load_power(&d).len(), 1);
         drop(p);
-        assert!(PowerStore::open(&d).is_some(), "the recorder takes over when the app quits");
+        assert!(soon(|| PowerStore::open(&d).is_some()), "the recorder takes over when the app quits");
         drop(s);
         let _ = fs::remove_dir_all(&d);
     }

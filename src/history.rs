@@ -71,7 +71,6 @@ impl Blank {
     }
 
     /// The same for an empty list: a heading and a sentence under it.
-    #[allow(dead_code)] // for the process list, which another part owns
     pub fn explain(&self) -> (&'static str, String) {
         let day = |t: f64| format!("{}, {}", format::day_date(t), format::clock(t, format::ClockFmt::Hm));
         if self.open {

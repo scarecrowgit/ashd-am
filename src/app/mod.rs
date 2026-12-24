@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*};
 
 use crate::columns::{self, ColId, ORDERS};
-use crate::history::{History, ProcSeries, SysSeries, Window as TimeWindow};
+use crate::history::{Blank, History, ProcSeries, SysSeries, Window as TimeWindow};
 use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode};
 use crate::model::{Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
 use crate::power::{self, PowerSeries};
@@ -63,6 +63,8 @@ pub struct Moment {
     pub pseries: Option<Arc<PowerSeries>>,
     /// The cursor sits in a hole in the battery samples (suspend, nothing recording).
     pub pgap: Option<power::Gap>,
+    /// Nothing was measured at the cursor: the machine was off or asleep, or nobody recorded.
+    pub gone: Option<Blank>,
 }
 
 impl Moment {
@@ -505,7 +507,9 @@ impl AmApp {
             });
         }
 
-        Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap }
+        let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
+        m.gone = self.find_gone(&m);
+        m
     }
 
     /// A system battery exists (everything battery-related is hidden otherwise).
