@@ -372,7 +372,7 @@ fn plot(r: Row, idx: usize, frac: f32, t: &Theme) -> Div {
                     if let Some(v) = &second {
                         paint::line(window, &b, v, r.max, p, paint::over(bg, r.color, 0.45), 1.);
                     }
-                    paint::lit_line(window, &b, &past, r.max, p, (r.color, bg), 1.5, frac);
+                    paint::lit_line(window, &b, &past, r.max, p, (r.color, bg), frac);
                 }
                 if let Some(v) = &mine {
                     paint::line(window, &b, v, r.max, p, white, 1.25);

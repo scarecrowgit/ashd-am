@@ -121,12 +121,12 @@ fn glow(bg: Hsla, color: Hsla, x: f32) -> Hsla {
 }
 
 /// A line that brightens from the left edge to `cut` (a fraction of the width: the cursor).
-pub fn lit_line(window: &mut Window, b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot, (color, bg): (Hsla, Hsla), width: f32, cut: f32) {
+pub fn lit_line(window: &mut Window, b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot, (color, bg): (Hsla, Hsla), cut: f32) {
     let reach = (f32::from(b.size.width) * cut).max(1.0);
     for seg in segments(&points(b, vals, max, plot)) {
         let at = |p: Point<Pixels>| f32::from(p.x - b.origin.x) / reach;
         let ends = (glow(bg, color, at(seg[0])), glow(bg, color, at(seg[seg.len() - 1])));
-        if let Some(path) = stroke(&seg, width) {
+        if let Some(path) = stroke(&seg, 1.5) {
             window.paint_path(path, linear_gradient(90., linear_color_stop(ends.0, 0.), linear_color_stop(ends.1, 1.)));
         }
     }
