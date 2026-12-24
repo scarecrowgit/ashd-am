@@ -132,12 +132,14 @@ pub struct Theme {
     /// The mock's #4A4842: "irq"/"cache" segments.
     pub dim: Hsla,
     /// The mock's #22221E: area under the history charts.
+    #[allow(dead_code)] // history: its charts were the last to use it
     pub area: Hsla,
     pub accent: Hsla,
     pub on_accent: Hsla,
     pub ok: Hsla,
     pub warn: Hsla,
     pub err: Hsla,
+    #[allow(dead_code)] // history: its charts were the last to use it
     pub info: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,

@@ -252,6 +252,8 @@ pub struct Settings {
     pub boxes: Boxes,
     pub cpu_style: CpuStyle,
     pub density: Density,
+    // history: one line per core instead of the processor's curve
+    pub every_core: bool,
     pub screens: Vec<Screen>,
     pub screen: usize,
     pub sort: ColId,
@@ -268,6 +270,7 @@ impl Default for Settings {
             boxes: Boxes::default(),
             cpu_style: CpuStyle::Bar,
             density: Density::Normal,
+            every_core: false,
             screens: default_screens(),
             screen: 0,
             sort: ColId::Cpu,

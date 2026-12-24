@@ -2,7 +2,9 @@
 //!
 //! - `sys-10s.jsonl` — one [`SysFrame`] every 10 s, trimmed to the last 24 h
 //! - `sys-5m.jsonl`  — 5-minute rollups of what aged out of the 10 s log, 7 days
-//! - `events.jsonl`  — the event lane, 7 days
+//! - `events.jsonl`  — jobs and other events, 7 days. A job that goes on is written again with
+//!   its new end (`end`, once a minute and when it is over); reading keeps the latest line, and
+//!   lines from before there was an `end` load as they are.
 //! - `power.jsonl`   — battery samples ([`PowerFrame`]), 8 days; only on a machine with a
 //!   battery. Added later than the others: a store without it simply has no battery history,
 //!   and the sys / event lines did not change.
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::history::{DAY, POWER_SPAN, WEEK};
+use crate::history::{DAY, POWER_SPAN, WEEK, event_t, merge_events};
 use crate::model::{Event, PowerFrame, SysFrame};
 
 pub fn state_dir() -> PathBuf {
@@ -102,7 +104,7 @@ impl Store {
     pub fn trim(&self, now: f64) {
         trim_file::<SysFrame>(&self.dir.join(SYS10), now - DAY, |f| f.t);
         trim_file::<SysFrame>(&self.dir.join(SYS5M), now - WEEK, |f| f.t);
-        trim_file::<Event>(&self.dir.join(EVENTS), now - WEEK, |e| e.t);
+        trim_events(&self.dir.join(EVENTS), now - WEEK);
     }
 }
 
@@ -130,6 +132,21 @@ fn trim_file<T: DeserializeOwned + Serialize>(path: &Path, min_t: f64, t_of: imp
     if keep.len() == all.len() && path.exists() {
         return;
     }
+    rewrite(path, &keep);
+}
+
+/// Old events go, and of the lines of one job only its latest end stays.
+fn trim_events(path: &Path, min_t: f64) {
+    let all: Vec<Event> = read_lines(path);
+    let lines = all.len();
+    let mut keep = merge_events(all);
+    keep.retain(|e| event_t(e) >= min_t);
+    if keep.len() < lines {
+        rewrite(path, &keep.iter().collect::<Vec<_>>());
+    }
+}
+
+fn rewrite<T: Serialize>(path: &Path, keep: &[&T]) {
     let tmp = path.with_extension("jsonl.tmp");
     let Ok(mut f) = File::create(&tmp) else { return };
     let mut ok = true;
@@ -166,7 +183,7 @@ mod tests {
             s.append_sys10(&SysFrame { t: i as f64 * 10_000.0, cpu: i as f32, ..Default::default() });
         }
         s.append_rollups(&[SysFrame { t: 5.0, ..Default::default() }]);
-        s.append_event(&Event { t: 1.0, kind: EventKind::Warn, text: "x".into() });
+        s.append_event(&Event { t: 1.0, kind: EventKind::Warn, text: "x".into(), end: None });
         let (a, b, c) = load(&d);
         assert_eq!((a.len(), b.len(), c.len()), (10, 1, 1));
         assert_eq!(a[3].cpu, 3.0);
@@ -191,7 +208,23 @@ mod tests {
         let (a, b, c) = load(&d);
         assert_eq!((a.len(), b.len(), c.len()), (1, 0, 1));
         assert_eq!(a[0].cpu, 12.5);
+        assert_eq!(c[0].end, None, "events had no end then");
         assert!(load_power(&d).is_empty(), "no power.jsonl: no battery history, no error");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_job_is_one_line_after_a_trim() {
+        let d = tmpdir("jobs");
+        let s = Store::open(&d).expect("writer");
+        let job = |end| Event { t: 100.0, kind: EventKind::Run, text: "cargo test".into(), end };
+        for end in [100.0, 160.0, 200.0] {
+            s.append_event(&job(Some(end)));
+        }
+        s.append_event(&Event { t: 50.0, ..job(None) });
+        assert_eq!(load(&d).2.len(), 4);
+        s.trim(WEEK + 150.0);
+        assert_eq!(load(&d).2, vec![job(Some(200.0))]);
         let _ = fs::remove_dir_all(&d);
     }
 

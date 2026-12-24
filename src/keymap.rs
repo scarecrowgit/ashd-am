@@ -177,6 +177,8 @@ pub enum Action {
     PrevScreen,
     ClearFilter,
     Tab(DetailTab),
+    // history: every core over time, or all together
+    EveryCore,
     // act
     Nice(i32),
     TagMove,
@@ -312,6 +314,8 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '5' => A::ToggleBox(Box_::Hist),
                     '6' => A::ToggleBox(Box_::Bat),
                     'b' | 'B' => A::Battery,
+                    // history
+                    'g' => A::EveryCore,
                     'N' => A::IfaceNext,
                     _ => return None,
                 },
@@ -446,6 +450,7 @@ mod tests {
         assert_eq!(action(Mode::Main, key("f9", None, false)), Some(Action::Kill));
         assert_eq!(action(Mode::Main, key("tab", None, true)), Some(Action::PrevScreen));
         assert_eq!(m("y", "y", false), None);
+        assert_eq!(m("g", "g", false), Some(Action::EveryCore));
         assert_eq!(m("b", "B", true), Some(Action::Battery));
         assert_eq!(m("6", "6", false), Some(Action::ToggleBox(Box_::Bat)));
         assert_eq!(action(Mode::Modal(Modal::Battery), key("b", Some("B"), true)), Some(Action::Close));

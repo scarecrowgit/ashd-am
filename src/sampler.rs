@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::history::{COARSE_STEP, FINE_STEP, History};
+use crate::history::{ASLEEP, COARSE_STEP, FINE_STEP, History};
 use crate::model::{BatteryInfo, DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, PowerFrame, ProcRow, Rapl, Snapshot, SysFrame};
 use crate::store::{self, PowerStore, Store};
 use crate::sys::inspect;
@@ -102,6 +102,46 @@ impl GpuProcs {
 
 const SHELLS: [&str; 11] = ["bash", "zsh", "fish", "sh", "dash", "nu", "xonsh", "elvish", "ksh", "tcsh", "csh"];
 
+// history: events that last
+/// How often an event that goes on is written to the disk again.
+const SAVE_EVERY: f64 = 60.0;
+/// Memory is short again within this: still the same event.
+const PRESSURE_CALM: f64 = 60.0;
+
+/// An event that goes on, and when its end was last written down.
+struct Going {
+    ev: Event,
+    saved: f64,
+}
+
+impl Going {
+    fn new(t: f64, kind: EventKind, text: String, now: f64) -> Going {
+        Going { ev: Event { t, kind, text, end: Some(now.max(t)) }, saved: f64::NEG_INFINITY }
+    }
+
+    /// Its line for the disk, when that is due (`over`: the last one).
+    fn save(&mut self, now: f64, over: bool) -> Option<Event> {
+        (over || now - self.saved >= SAVE_EVERY).then(|| {
+            self.saved = now;
+            self.ev.clone()
+        })
+    }
+}
+
+/// What one look at the machine changed: events for the history, and those due on the disk.
+#[derive(Default)]
+struct Changes {
+    show: Vec<Event>,
+    save: Vec<Event>,
+}
+
+impl Changes {
+    fn once(&mut self, e: Event) {
+        self.show.push(e.clone());
+        self.save.push(e);
+    }
+}
+
 /// A history frame: totals plus the process rows of that moment.
 pub type HistFrame = (SysFrame, Vec<ProcRow>);
 
@@ -128,7 +168,10 @@ pub struct Sampler {
     // event detectors
     oom_prev: Option<u64>,
     suspend_prev: Option<f64>,
-    pressure_quiet_until: f64,
+    /// Memory running short: the event, and when that was last so.
+    pressure: Option<Going>,
+    /// Jobs that still run, by their root process.
+    jobs: HashMap<Key, Going>,
     evented: HashSet<Key>,
     fine_rows_prev: HashMap<Key, (u32, Arc<str>, u64)>,
     // power
@@ -209,7 +252,8 @@ impl Sampler {
             started: now_unix(),
             oom_prev: None,
             suspend_prev: None,
-            pressure_quiet_until: 0.0,
+            pressure: None,
+            jobs: HashMap::new(),
             evented: HashSet::new(),
             fine_rows_prev: HashMap::new(),
             power_src: PowerSources::find(),
@@ -487,15 +531,15 @@ impl Sampler {
             .collect()
     }
 
-    /// Event lane detectors, run once per fine frame.
-    fn detect_events(&mut self, t: f64, rows: &[ProcRow], hist: &History) -> Vec<Event> {
-        let mut ev = Vec::new();
-        // resume from suspend: boot clock runs on while the monotonic clock stops
+    /// What went on, looked at once per fine frame.
+    fn detect_events(&mut self, t: f64, rows: &[ProcRow], hist: &History) -> Changes {
+        let mut ev = Changes::default();
+        // a suspend: the boot clock runs on while the monotonic clock stops
         let gap = clock(libc::CLOCK_BOOTTIME) - clock(libc::CLOCK_MONOTONIC);
         if let Some(prev) = self.suspend_prev
             && gap - prev > 5.0
         {
-            ev.push(Event { t, kind: EventKind::Info, text: "resume from suspend".into() });
+            ev.once(Event { t: t - (gap - prev), kind: EventKind::Info, text: ASLEEP.into(), end: Some(t) });
         }
         self.suspend_prev = Some(gap);
 
@@ -510,23 +554,19 @@ impl Sampler {
                 Some((_, (pid, name, _))) => format!("OOM killer: {name} (pid {pid})"),
                 None => "OOM killer".to_string(),
             };
-            ev.push(Event { t, kind: EventKind::Err, text });
+            ev.once(Event { t, kind: EventKind::Err, text, end: None });
         }
         self.oom_prev = Some(oom);
 
         // memory pressure
         let some10 = procfs::parse_pressure_some10(&read("/proc/pressure/memory"));
-        if some10 >= 10.0 && t >= self.pressure_quiet_until {
-            let kswapd = rows.iter().any(|r| r.name.starts_with("kswapd") && r.cpu > 1.0);
-            let text = if kswapd { "kswapd0 · memory pressure".to_string() } else { format!("memory pressure · {some10:.0}% stalled") };
-            ev.push(Event { t, kind: EventKind::Warn, text });
-            self.pressure_quiet_until = t + 600.0;
-        }
+        self.memory_short(t, some10 >= 10.0, &mut ev);
+        self.follow_jobs(t, rows, &mut ev);
 
         // notable jobs: a command that burned 15 cpu-seconds or moved 1 GiB, at its start
         let by_pid: HashMap<u32, &ProcRow> = rows.iter().map(|r| (r.pid, r)).collect();
         for r in rows {
-            if r.kind != Kind::Proc || self.evented.contains(&r.key) || r.start_t < self.started - 60.0 {
+            if r.kind != Kind::Proc || self.evented.contains(&r.key) {
                 continue;
             }
             if r.time_s < 15.0 && r.rd_bytes + r.wr_bytes < (1 << 30) {
@@ -543,13 +583,78 @@ impl Sampler {
             let fresh = !self.evented.contains(&root.key);
             self.evented.insert(r.key);
             self.evented.insert(root.key);
-            if fresh && root.start_t >= self.started - 60.0 {
-                ev.push(Event { t: root.start_t.max(hist.oldest().unwrap_or(root.start_t)), kind: EventKind::Run, text: job_label(&root.cmd) });
+            if !fresh {
+                continue;
             }
+            let text = job_label(&root.cmd);
+            // one that was running before is only taken up again, never made up from its age
+            let known = hist.events.iter().find(|e| e.kind == EventKind::Run && e.text == text && (e.t - root.start_t).abs() < 2.0).map(|e| e.t);
+            if known.is_none() && root.start_t < self.started - 60.0 {
+                continue;
+            }
+            let mut job = Going::new(known.unwrap_or(root.start_t), EventKind::Run, text, t);
+            ev.show.push(job.ev.clone());
+            ev.save.extend(job.save(t, false));
+            self.jobs.insert(root.key, job);
         }
         self.fine_rows_prev = rows.iter().map(|r| (r.key, (r.pid, r.name.clone(), r.rss_kb))).collect();
         ev
     }
+
+    /// Jobs last until their root process is gone; the end is the last moment it was seen.
+    fn follow_jobs(&mut self, t: f64, rows: &[ProcRow], ev: &mut Changes) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let alive: HashSet<Key> = rows.iter().filter(|r| r.state != 'Z').map(|r| r.key).collect();
+        self.jobs.retain(|key, job| {
+            let runs = alive.contains(key);
+            if runs {
+                job.ev.end = Some(t);
+                ev.show.push(job.ev.clone());
+            }
+            ev.save.extend(job.save(t, !runs));
+            runs
+        });
+    }
+
+    fn memory_short(&mut self, t: f64, short: bool, ev: &mut Changes) {
+        if short {
+            let p = self.pressure.get_or_insert_with(|| Going::new(t, EventKind::Warn, "memory was short".into(), t));
+            p.ev.end = Some(t);
+            ev.show.push(p.ev.clone());
+            ev.save.extend(p.save(t, false));
+        } else if let Some(p) = &mut self.pressure
+            && t - p.ev.end.unwrap_or(p.ev.t) > PRESSURE_CALM
+        {
+            ev.save.extend(p.save(t, true));
+            self.pressure = None;
+        }
+    }
+}
+
+/// When the machine was off, from the journal's list of boots: between the last entry of one
+/// and the first of the next. `ASHD_AM_BOOTS` names a file to read instead (tests).
+fn boots() -> Vec<(f64, f64)> {
+    let json = match std::env::var_os("ASHD_AM_BOOTS") {
+        Some(file) => fs::read_to_string(file).unwrap_or_default(),
+        None => std::process::Command::new("journalctl")
+            .args(["--list-boots", "--output=json", "--no-pager", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default(),
+    };
+    parse_boots(&json)
+}
+
+fn parse_boots(json: &str) -> Vec<(f64, f64)> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+    let at = |b: &serde_json::Value, k: &str| b[k].as_f64().map(|us| us / 1e6);
+    let mut on: Vec<(f64, f64)> = list.iter().filter_map(|b| Some((at(b, "first_entry")?, at(b, "last_entry")?))).collect();
+    on.sort_by(|a, b| a.0.total_cmp(&b.0));
+    on.windows(2).map(|w| (w[0].1, w[1].0)).filter(|o| o.1 > o.0).collect()
 }
 
 /// "/nix/store/…/bin/cargo build --release" → "cargo build --release" (≤ 48 chars).
@@ -574,6 +679,16 @@ pub fn job_label(cmd: &str) -> String {
 /// history is updated in place. With `persist`, the 10 s log and rollups are written.
 pub fn spawn(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapshot>>>, interval: Duration) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
+    if out.is_some() {
+        // takes about a second; only a window has a use for it
+        let hist = hist.clone();
+        let _ = std::thread::Builder::new().name("ashd-am-boots".into()).spawn(move || {
+            let off = boots();
+            if let Ok(mut h) = hist.write() {
+                h.set_off(off);
+            }
+        });
+    }
     std::thread::Builder::new().name("ashd-am-sampler".into()).spawn(move || run(hist, out, rx, interval)).expect("spawn sampler");
     tx
 }
@@ -632,7 +747,7 @@ fn run(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapsho
         if fine.is_some() || coarse.is_some() {
             let events = match (&fine, hist.read()) {
                 (Some((_, rows)), Ok(h)) => s.detect_events(t, rows, &h),
-                _ => Vec::new(),
+                _ => Changes::default(),
             };
             if let Ok(mut h) = hist.write() {
                 if let Some((f, rows)) = &fine {
@@ -642,10 +757,10 @@ fn run(hist: Arc<RwLock<History>>, out: Option<smol::channel::Sender<Arc<Snapsho
                 if let Some((f, rows)) = &coarse {
                     h.push_procs(true, f.t, rows);
                 }
-                for e in events {
-                    h.push_event(e.clone());
-                    to_persist.push(e);
+                for e in events.show {
+                    h.put_event(e);
                 }
+                to_persist = events.save;
                 rolled = h.age_out(t);
             }
         }
@@ -736,6 +851,71 @@ mod tests {
         assert_eq!(job_label("/nix/store/abc-cargo/bin/cargo build --release"), "cargo build --release");
         assert_eq!(job_label("rsync -a /home/user/ /run/media/user/KINGSTON/backup/really/long/path"), "rsync -a /home/user/ path");
         assert!(job_label(&format!("x {}", "y ".repeat(60))).ends_with('…'));
+    }
+
+    fn job_row(key: Key, pid: u32, ppid: u32, cmd: &str, start_t: f64, time_s: f64) -> ProcRow {
+        let mut s = Sampler::new();
+        let (snap, _, _) = s.sample();
+        let mut r = snap.procs[0].clone();
+        (r.key, r.pid, r.ppid, r.kind, r.state) = (key, pid, ppid, Kind::Proc, 'R');
+        (r.name, r.cmd) = (cmd.split(' ').next().unwrap_or("").into(), cmd.into());
+        (r.start_t, r.time_s, r.rd_bytes, r.wr_bytes) = (start_t, time_s, 0, 0);
+        r
+    }
+
+    #[test]
+    fn a_job_begins_and_ends() {
+        let mut s = Sampler::new();
+        let mut h = History::new();
+        let t0 = s.started;
+        let cargo = job_row(7, 100, 50, "cargo test", t0 + 5.0, 1.0);
+        let rustc = |cpu| job_row(8, 101, 100, "rustc x", t0 + 6.0, cpu);
+        let saved = std::cell::RefCell::new(Vec::new());
+        let step = |s: &mut Sampler, h: &mut History, t: f64, rows: &[ProcRow]| {
+            let c = s.detect_events(t0 + t, rows, h);
+            c.show.into_iter().for_each(|e| h.put_event(e));
+            saved.borrow_mut().extend(c.save.into_iter().filter(|e| e.kind == EventKind::Run));
+        };
+        let runs = |h: &History| h.events.iter().filter(|e| e.kind == EventKind::Run).cloned().collect::<Vec<_>>();
+        step(&mut s, &mut h, 10.0, &[cargo.clone(), rustc(4.0)]);
+        assert!(runs(&h).is_empty(), "nothing notable yet");
+        for i in 0..50 {
+            step(&mut s, &mut h, 20.0 + i as f64 * 2.0, &[cargo.clone(), rustc(16.0)]);
+        }
+        // named after what the user started, from its own beginning, going on
+        assert_eq!(runs(&h), vec![Event { t: t0 + 5.0, kind: EventKind::Run, text: "cargo test".into(), end: Some(t0 + 118.0) }]);
+        step(&mut s, &mut h, 120.0, &[]);
+        step(&mut s, &mut h, 122.0, &[]);
+        assert_eq!(runs(&h)[0].end, Some(t0 + 118.0), "the last moment it was seen");
+        assert!(s.jobs.is_empty());
+        assert_eq!(saved.borrow().iter().map(|e| (e.end.unwrap_or(t0) - t0).round()).collect::<Vec<_>>(), [20.0, 80.0, 118.0]);
+
+        // the app starts again while a job runs: only one it knew goes on
+        let mut again = Sampler::new();
+        again.started = t0 + 4000.0;
+        let old = job_row(3, 200, 50, "nix build", t0 + 9.0, 900.0);
+        step(&mut again, &mut h, 4000.0, &[cargo, rustc(60.0), old]);
+        let now: Vec<_> = runs(&h);
+        assert_eq!((now.len(), now[0].end), (1, Some(t0 + 4000.0)));
+    }
+
+    #[test]
+    fn memory_short_is_one_stretch() {
+        let mut s = Sampler::new();
+        let mut c = Changes::default();
+        for t in 0..200 {
+            s.memory_short(t as f64, (10..20).contains(&t) || (50..60).contains(&t), &mut c);
+        }
+        assert!(s.pressure.is_none());
+        let last = c.save.last().unwrap();
+        assert_eq!((last.t, last.end, c.save.len()), (10.0, Some(59.0), 2));
+    }
+
+    #[test]
+    fn off_between_boots() {
+        let json = r#"[{"index":-1,"boot_id":"a","first_entry":1000000000,"last_entry":2000500000},{"index":0,"boot_id":"b","first_entry":5000000000,"last_entry":6000000000}]"#;
+        assert_eq!(parse_boots(json), vec![(2000.5, 5000.0)]);
+        assert!(parse_boots("No journal files were found.").is_empty());
     }
 
     #[test]

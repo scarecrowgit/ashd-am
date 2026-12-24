@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, canvas, point, prelude::*, px};
+use gpui::{Bounds, Hsla, Path, PathBuilder, Pixels, Point, Rgba, Window, canvas, linear_color_stop, linear_gradient, point, prelude::*, px};
 
 /// Vertical layout of a chart inside its canvas: the plot occupies `top..top+height`.
 #[derive(Clone, Copy)]
@@ -13,10 +13,17 @@ pub struct Plot {
     pub height: f32,
 }
 
+impl Plot {
+    /// Where `v` lies under the top of the canvas.
+    pub fn y(self, v: f32, max: f32) -> f32 {
+        let max = if max > 0.0 && max.is_finite() { max } else { 1.0 };
+        self.top + self.height - (v / max).clamp(0.0, 1.0) * self.height
+    }
+}
+
 fn points(b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot) -> Vec<Option<Point<Pixels>>> {
     let n = vals.len();
     let w = f32::from(b.size.width);
-    let max = if max > 0.0 && max.is_finite() { max } else { 1.0 };
     vals.iter()
         .enumerate()
         .map(|(i, v)| {
@@ -24,8 +31,7 @@ fn points(b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot) -> Vec<Option<
                 return None;
             }
             let x = if n > 1 { i as f32 / (n - 1) as f32 * w } else { 0.0 };
-            let y = plot.top + plot.height - (v / max).clamp(0.0, 1.0) * plot.height;
-            Some(point(b.origin.x + px(x), b.origin.y + px(y)))
+            Some(point(b.origin.x + px(x), b.origin.y + px(plot.y(*v, max))))
         })
         .collect()
 }
@@ -49,15 +55,22 @@ fn segments(pts: &[Option<Point<Pixels>>]) -> Vec<Vec<Point<Pixels>>> {
     out
 }
 
+/// A polyline; a single point becomes a short dash.
+fn stroke(seg: &[Point<Pixels>], width: f32) -> Option<Path<Pixels>> {
+    let mut pb = PathBuilder::stroke(px(width));
+    pb.move_to(seg[0]);
+    for p in &seg[1..] {
+        pb.line_to(*p);
+    }
+    if seg.len() == 1 {
+        pb.line_to(point(seg[0].x + px(1.5), seg[0].y));
+    }
+    pb.build().ok()
+}
+
 pub fn line(window: &mut Window, b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot, color: Hsla, width: f32) {
     for seg in segments(&points(b, vals, max, plot)) {
-        let seg = if seg.len() == 1 { vec![seg[0], point(seg[0].x + px(1.5), seg[0].y)] } else { seg };
-        let mut pb = PathBuilder::stroke(px(width));
-        pb.move_to(seg[0]);
-        for p in &seg[1..] {
-            pb.line_to(*p);
-        }
-        if let Ok(path) = pb.build() {
+        if let Some(path) = stroke(&seg, width) {
             window.paint_path(path, color);
         }
     }
@@ -94,26 +107,75 @@ pub fn hline(window: &mut Window, b: &Bounds<Pixels>, y: f32, color: Hsla, dashe
     }
 }
 
-/// A dashed 1px segment between two points given as (fraction of the width, y in px),
-/// clipped to the bounds horizontally.
-pub fn dashed(window: &mut Window, b: &Bounds<Pixels>, p0: (f32, f32), p1: (f32, f32), color: Hsla) {
-    let w = f32::from(b.size.width);
-    let (mut a, mut c) = (p0, p1);
-    if c.0 <= a.0 || c.0 < 0.0 || a.0 > 1.0 {
-        return;
+/// `color` at `a` over `bg`, opaque: where the pieces of a stroke meet, a see-through colour
+/// would show the joints.
+pub fn over(bg: Hsla, color: Hsla, a: f32) -> Hsla {
+    let (b, c) = (Rgba::from(bg), Rgba::from(color));
+    let m = |x: f32, y: f32| x + (y - x) * a;
+    Rgba { r: m(b.r, c.r), g: m(b.g, c.g), b: m(b.b, c.b), a: 1.0 }.into()
+}
+
+/// How a line of light looks at `x` (0..1 of the way to the cursor): dim on the left, full there.
+fn glow(bg: Hsla, color: Hsla, x: f32) -> Hsla {
+    over(bg, color, 0.3 + 0.7 * x.clamp(0.0, 1.0))
+}
+
+/// A line that brightens from the left edge to `cut` (a fraction of the width: the cursor).
+pub fn lit_line(window: &mut Window, b: &Bounds<Pixels>, vals: &[f32], max: f32, plot: Plot, (color, bg): (Hsla, Hsla), width: f32, cut: f32) {
+    let reach = (f32::from(b.size.width) * cut).max(1.0);
+    for seg in segments(&points(b, vals, max, plot)) {
+        let at = |p: Point<Pixels>| f32::from(p.x - b.origin.x) / reach;
+        let ends = (glow(bg, color, at(seg[0])), glow(bg, color, at(seg[seg.len() - 1])));
+        if let Some(path) = stroke(&seg, width) {
+            window.paint_path(path, linear_gradient(90., linear_color_stop(ends.0, 0.), linear_color_stop(ends.1, 1.)));
+        }
     }
-    let lerp = |x: f32| p0.1 + (p1.1 - p0.1) * ((x - p0.0) / (p1.0 - p0.0));
-    if a.0 < 0.0 {
-        a = (0.0, lerp(0.0));
+}
+
+/// How strong the light of a core is at `v` %: its opacity, `None` for an idle one.
+pub fn core_light(v: f32) -> Option<f32> {
+    const STEPS: [(f32, f32); 6] = [(3., 0.09), (8., 0.18), (16., 0.3), (32., 0.48), (60., 0.72), (86., 0.95)];
+    STEPS.iter().rev().find(|(from, _)| v >= *from).map(|(_, light)| *light)
+}
+
+/// The height of a plot with one line per core, when `h` is what it should have: a core needs
+/// at least a pixel.
+pub fn cores_height(h: f32, cores: usize) -> f32 {
+    h.max(cores as f32 + 1.0)
+}
+
+/// Every core over time, a line of light each: the first at the top, all of one thickness.
+/// `color` up to bucket `idx`, `rest` after it.
+pub fn cores(window: &mut Window, b: &Bounds<Pixels>, cores: &[Vec<f32>], idx: usize, color: Hsla, rest: Hsla) {
+    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+    let pitch = (h / cores.len().max(1) as f32).floor().max(1.0);
+    let thick = (pitch * 0.667).round().max(1.0);
+    let top = (h - pitch * cores.len() as f32).max(0.0).floor();
+    for (c, vals) in cores.iter().enumerate() {
+        let n = vals.len();
+        let x = |i: usize| (i as f32 / n as f32 * w).round();
+        // neighbours of one strength are one quad
+        let look = |i: usize| core_light(vals[i]).map(|a| (a, i <= idx));
+        let mut from = 0;
+        for i in 1..=n {
+            if i < n && look(i) == look(from) {
+                continue;
+            }
+            if let Some((a, past)) = look(from) {
+                let origin = point(b.origin.x + px(x(from)), b.origin.y + px(top + c as f32 * pitch));
+                let color = Hsla { a, ..if past { color } else { rest } };
+                window.paint_quad(gpui::fill(Bounds { origin, size: gpui::size(px(x(i) - x(from)), px(thick)) }, color));
+            }
+            from = i;
+        }
     }
-    if c.0 > 1.0 {
-        c = (1.0, lerp(1.0));
-    }
-    let mut pb = PathBuilder::stroke(px(1.2)).dash_array(&[px(3.), px(3.)]);
-    pb.move_to(point(b.origin.x + px(a.0 * w), b.origin.y + px(a.1)));
-    pb.line_to(point(b.origin.x + px(c.0 * w), b.origin.y + px(c.1)));
-    if let Ok(path) = pb.build() {
-        window.paint_path(path, color);
+}
+
+/// The point where the cursor crosses a line: 7 px, in a ring of the page.
+pub fn dot(window: &mut Window, at: Point<Pixels>, color: Hsla, bg: Hsla) {
+    for (r, c) in [(6.5, bg), (3.5, color)] {
+        let b = Bounds { origin: point(at.x - px(r), at.y - px(r)), size: gpui::size(px(2. * r), px(2. * r)) };
+        window.paint_quad(gpui::fill(b, c).corner_radii(px(r)));
     }
 }
 
@@ -169,4 +231,28 @@ fn sparkline_canvas(vals: Vec<f32>, max: f32, color: Hsla, width: f32, cursor: O
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_of_a_core() {
+        assert_eq!((core_light(0.0), core_light(f32::NAN)), (None, None));
+        assert_eq!((core_light(3.0), core_light(59.9), core_light(100.0)), (Some(0.09), Some(0.48), Some(0.95)));
+        assert_eq!((cores_height(73., 24), cores_height(73., 128)), (73., 129.));
+    }
+
+    #[test]
+    fn colours_mix_opaque() {
+        let mid = Rgba::from(over(gpui::black(), gpui::white(), 0.5));
+        assert!((mid.r - 0.5).abs() < 0.01 && mid.a == 1.0);
+    }
+
+    #[test]
+    fn a_plot_keeps_its_line_inside() {
+        let p = Plot { top: 6., height: 30. };
+        assert_eq!((p.y(0., 100.), p.y(100., 100.), p.y(500., 100.), p.y(1., 0.)), (36., 6., 6., 6.));
+    }
 }

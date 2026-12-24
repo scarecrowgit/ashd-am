@@ -1,580 +1,823 @@
-//! History charts: event lane, cpu / memory / gpu / network / disk over the range with
-//! the selected process overlaid in the accent colour, time ticks, the cursor, and the
-//! scrubber. Hover previews a moment, click pins it. On a machine with a battery two more
-//! rows: the charge level and the power (draw from the battery, or the charge rate), with
-//! time on the charger tinted and holes in the samples (suspend, nothing recording) bridged
-//! by a dashed line instead of an invented draw.
+//! The history: the loads over the range, one row and one colour each, with the chosen
+//! process in white; under them the jobs, each a line from its beginning to its end; the time
+//! cursor over all of it. The part up to the cursor is lit, what comes after it is grey.
+//! Hover previews a moment, click pins it, drag moves it. On a machine with a battery two more
+//! rows: its level and the machine's draw. Where nothing was measured the lines break, and the
+//! lanes say why when that is known.
 
-use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Window, canvas, div, prelude::*, px, relative};
+use std::cell::RefCell;
+use std::sync::Arc;
 
-use super::kit::mono;
+use gpui::{
+    AnyElement, Context, DispatchPhase, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TextRun, Window, canvas, div, font, point,
+    prelude::*, px, relative,
+};
+
+use super::kit::{self, mono};
 use super::paint::{self, Plot};
 use super::{AmApp, Moment};
-use crate::format;
-use crate::history::ProcSeries;
-use crate::model::{BatStatus, EventKind};
-use crate::power::{self, PowerSeries};
-use crate::theme::{alpha, theme};
+use crate::format::{self, ClockFmt};
+use crate::history::{Blank, BlankKind, ProcSeries, Window as TimeWindow, bridge, event_t, event_words, job_name};
+use crate::keymap::Action;
+use crate::model::{BatStatus, Event, EventKind, Kind};
+use crate::power;
+use crate::settings::RangeKind;
+use crate::theme::{Theme, alpha, theme};
 
-const LABEL_W: f32 = 132.;
-const ROW_H: f32 = 42.;
+/// Air over the first row and beside the block.
+const TOP: f32 = 6.;
+const SIDE: f32 = 20.;
+const TICKS_H: f32 = 20.;
+const LANE_H: f32 = 18.;
+/// 1 Gb/s, for the fixed network scale.
+const GIGABIT: f32 = 125.;
+/// An event seen this recently still goes on (frames come every 2 s, every 5 s at the slowest).
+const GOING_ON: f64 = 8.;
 
-struct Chart {
-    title: &'static str,
-    sub: String,
-    total: Vec<f32>,
-    max: f32,
-    proc_: Option<Vec<f32>>,
-    now: String,
-    proc_now: String,
-}
+/// (window, history version, stretches without data)
+pub type BlanksCache = RefCell<Option<(TimeWindow, u64, Arc<Vec<Blank>>)>>;
 
-fn fmt_v(v: f32, unit: &str) -> String {
-    if !v.is_finite() {
-        return "—".into();
-    }
-    match unit {
-        "%" => {
-            if v < 10.0 {
-                format!("{v:.1}%")
-            } else {
-                format!("{}%", v.round() as i32)
+// ── what the moment under the cursor was like ─────────────────────────────
+
+impl AmApp {
+    fn blanks(&self, m: &Moment) -> Arc<Vec<Blank>> {
+        let Ok(h) = self.hist.read() else { return Arc::default() };
+        let mut cache = self.blanks.borrow_mut();
+        match &*cache {
+            Some((w, v, b)) if *w == m.win && (*v == h.version || self.paused) => b.clone(),
+            _ => {
+                let b = Arc::new(h.blanks(&m.win, m.now));
+                *cache = Some((m.win, h.version, b.clone()));
+                b
             }
         }
-        "G" => format::gib(v as f64),
-        _ => format!("{} MB/s", format::rate(v as f64)),
     }
+
+    /// Nothing was measured at the moment under the cursor: since when, until when, why.
+    pub fn gone(&self, m: &Moment) -> Option<Blank> {
+        if m.live || m.series.cpu.get(m.idx).is_none_or(|v| v.is_finite()) {
+            return None;
+        }
+        let (from, to) = (m.t - m.win.step, m.t);
+        let overlap = |b: &Blank| b.t1.min(to) - b.t0.max(from);
+        let blanks = self.blanks(m);
+        let best = blanks.iter().filter(|b| overlap(b) >= 0.0).max_by(|a, b| overlap(a).total_cmp(&overlap(b)));
+        Some(best.copied().unwrap_or(Blank { t0: from, t1: to, kind: BlankKind::Unmeasured, open: false }))
+    }
+
+    /// The sentence of the top line about a past moment: "35 min ago, cargo test was running,
+    /// memory was short"; "4 d 21 h ago, forge was off".
+    #[allow(dead_code)] // for the top line, which another part owns
+    pub fn past_sentence(&self, m: &Moment) -> String {
+        let ago = format!("{} ago", format::span((m.now - m.t).max(0.0)));
+        if let Some(b) = self.gone(m) {
+            let host = m.snap.as_ref().map(|s| s.machine.host.as_str()).unwrap_or("it");
+            return format!("{ago}, {}", b.words(host));
+        }
+        let events = self.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
+        format!("{ago}{}", went_on(&events, m.t - m.win.step, m.t, m.win.span()))
+    }
+}
+
+/// What went on between `from` and `to`, to follow "35 min ago".
+#[allow(dead_code)]
+fn went_on(events: &[Event], from: f64, to: f64, span: f64) -> String {
+    let overlap = |e: &Event| event_t(e).min(to) - e.t.max(from);
+    let then = || events.iter().filter(|e| overlap(e) >= 0.0);
+    // what ran most of the time; something open all day says less than a short job
+    let job = then().filter(|e| e.kind == EventKind::Run).min_by(|a, b| {
+        let long = |e: &Event| event_t(e) - e.t > span * 0.5;
+        long(a).cmp(&long(b)).then(overlap(b).total_cmp(&overlap(a))).then((event_t(a) - a.t).total_cmp(&(event_t(b) - b.t)))
+    });
+    let mut out = String::new();
+    if let Some(e) = job {
+        let (name, film) = job_name(&e.text);
+        out += &format!(", {name} {}", if film { "was on" } else { "was running" });
+    }
+    let mut said: Vec<String> = Vec::new();
+    for w in then().filter(|e| matches!(e.kind, EventKind::Warn | EventKind::Err)).map(event_words) {
+        if !said.contains(&w) {
+            out += &format!(", {w}");
+            said.push(w);
+        }
+    }
+    out
+}
+
+// ── rows ──────────────────────────────────────────────────────────────────
+
+struct Row {
+    name: &'static str,
+    value: String,
+    /// The second line: whose value, and the value.
+    who: String,
+    own: String,
+    color: Hsla,
+    total: Vec<f32>,
+    /// A quieter second line (what went out, what went into the battery).
+    second: Option<Vec<f32>>,
+    /// The chosen process.
+    mine: Option<Vec<f32>>,
+    max: f32,
+    h: f32,
+    /// One line per core in place of the total.
+    cores: Option<Vec<Vec<f32>>>,
+}
+
+fn plot_of(h: f32) -> Plot {
+    // the mock draws in `h` units over the `h - 1` px above the hairline
+    let k = (h - 1.) / h;
+    Plot { top: 6.2 * k, height: (h - 7.) * k }
 }
 
 fn at(vals: &[f32], i: usize) -> f32 {
     vals.get(i).copied().unwrap_or(f32::NAN)
 }
 
-pub fn render(app: &mut AmApp, m: &Moment, _window: &mut Window, cx: &mut Context<AmApp>) -> AnyElement {
-    let t = theme(cx).clone();
-    let n = m.win.n;
-    let idx = m.idx;
-    let frac = m.frac();
-    let s = &m.series;
+/// `0.4`, `12.3`, `140`; "—" when unknown.
+fn f1(v: f32) -> String {
+    if !v.is_finite() {
+        "—".into()
+    } else if v >= 99.95 {
+        format!("{v:.0}")
+    } else {
+        format!("{:.1}", v.max(0.0))
+    }
+}
+
+fn with(v: String, unit: &str) -> String {
+    if v == "—" { v } else { format!("{v}{unit}") }
+}
+
+fn whole(v: f32) -> String {
+    if v.is_finite() { format!("{v:.0}%") } else { "—".into() }
+}
+
+fn gib(v: f32) -> String {
+    if v.is_finite() { format::gib(v as f64) } else { "—".into() }
+}
+
+fn load_rows(app: &mut AmApp, m: &Moment, gone: bool, h: f32, t: &Theme) -> Vec<Row> {
+    let (n, idx, s, f) = (m.win.n, m.idx, &m.series, &m.frame);
     let ncpu = m.snap.as_ref().map(|s| s.machine.ncpu).unwrap_or(1).max(1) as f32;
-    let sel = m.sel_row().cloned();
+    let sel = m.sel_row().filter(|_| !gone).cloned();
     let ps: Option<ProcSeries> = sel.as_ref().and_then(|r| {
-        let key = if r.kind == crate::model::Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid).map(|x| x.key).unwrap_or(0) } else { r.key };
+        // a thread has no history of its own
+        let key = if r.kind == Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid).map(|x| x.key).unwrap_or(0) } else { r.key };
         app.proc_series(&m.win, &[key]).get(&key).cloned()
     });
-    let sel_name = sel.as_ref().map(|r| r.name.to_string()).unwrap_or_default();
-    let ifaces = m.snap.as_ref().map(|s| s.ifaces.clone()).unwrap_or_default();
-    let ifname = if ifaces.is_empty() { String::new() } else { ifaces[app.iface % ifaces.len()].name.clone() };
-    let net_down: Vec<f32> = s.net_of(&ifname).map(|(d, _)| d.to_vec()).unwrap_or_else(|| vec![f32::NAN; n]);
-    let f = &m.frame;
-    let live = m.live;
-    let pick = |series: &[f32], frame_v: f32| if live { frame_v } else { Some(at(series, idx)).filter(|v| v.is_finite()).unwrap_or(frame_v) };
+    let who = sel.as_ref().map(|r| r.name.to_string()).unwrap_or_default();
+    let own = |v: Option<String>| v.unwrap_or_default();
+    let ifaces = m.snap.as_ref().map(|s| s.ifaces.as_slice()).unwrap_or_default();
+    let iface = if ifaces.is_empty() { "" } else { ifaces[app.iface % ifaces.len()].name.as_str() };
 
-    let mut charts = vec![
-        Chart {
-            title: "cpu",
-            sub: "system %".into(),
-            total: s.cpu.clone(),
-            max: 100.0,
-            proc_: ps.as_ref().map(|p| p.cpu.iter().map(|v| v / ncpu).collect()),
-            now: fmt_v(pick(&s.cpu, f.cpu), "%"),
-            proc_now: String::new(),
+    // live, the newest bucket may still be empty: the line reaches the cursor all the same
+    let series = |v: Option<&[f32]>, now: f32| -> Vec<f32> {
+        let mut v = v.map(<[f32]>::to_vec).filter(|v| v.len() == n).unwrap_or_else(|| vec![f32::NAN; n]);
+        if m.live && !v[n - 1].is_finite() {
+            v[n - 1] = now;
+        }
+        v
+    };
+    let value = |v: &[f32], now: f32| if m.live { now } else { at(v, idx) };
+    let mine = |v: Option<Vec<f32>>, max: f32| v.filter(|v| paint::max_of(v, 0.0) > max * 0.045);
+
+    let cpu = series(Some(&s.cpu), f.cpu);
+    let mem = series(Some(&s.mem), f.mem);
+    let net = f.net_of(iface);
+    let down = series(s.net_of(iface).map(|n| n.0), net.map(|p| p.down).unwrap_or(f32::NAN));
+    let up = series(s.net_of(iface).map(|n| n.1), net.map(|p| p.up).unwrap_or(f32::NAN));
+    let gpu_now = f.gpu.as_ref().map(|g| g.util).unwrap_or(f32::NAN);
+    let gpu = series(Some(&s.gpu), gpu_now);
+    let disk = series(Some(&s.disk), f.dr + f.dw);
+
+    let most = paint::max_of(&down, 0.0).max(paint::max_of(&up, 0.0));
+    let net_max = if app.s.display.net_fixed { GIGABIT.max(most) } else { most.max(1.0) * 1.12 };
+    let disk_max = paint::max_of(&disk, 1.0) * 1.08;
+    let mem_max = m.snap.as_ref().map(|s| s.frame.mtot).unwrap_or(0.0).max(paint::max_of(&mem, 1.0));
+    // a graphics card nobody can read has no row
+    let has_gpu = gpu.iter().any(|v| v.is_finite()) || m.snap.as_ref().is_some_and(|s| s.frame.gpu.is_some());
+    let cores = app.s.every_core.then(|| s.cores.iter().map(|c| series(Some(c), f32::NAN)).collect::<Vec<_>>());
+    let map_h = paint::cores_height(if m.pseries.is_some() { 57. } else { 73. }, s.cores.len());
+
+    let row = |name, value, own, color, total, mine, max| Row { name, value, who: who.clone(), own, color, total, second: None, mine, max, h, cores: None };
+    let mut rows = vec![
+        Row {
+            h: if cores.is_some() { map_h } else { h },
+            cores,
+            ..row(
+                "Processor",
+                whole(value(&cpu, f.cpu)),
+                own(sel.as_ref().map(|r| with(f1(r.cpu / ncpu), "%"))),
+                t.prism[0],
+                cpu,
+                mine(ps.as_ref().map(|p| p.cpu.iter().map(|v| v / ncpu).collect()), 100.0),
+                100.0,
+            )
         },
-        Chart {
-            title: "memory",
-            sub: format!("of {}", format::gib(f.mtot.max(1.0) as f64)),
-            total: s.mem.clone(),
-            max: f.mtot.max(paint::max_of(&s.mem, 1.0)),
-            proc_: ps.as_ref().map(|p| p.mem.clone()),
-            now: fmt_v(pick(&s.mem, f.mem), "G"),
-            proc_now: String::new(),
-        },
-        Chart {
-            title: "gpu",
-            sub: "util %".into(),
-            total: s.gpu.clone(),
-            max: 100.0,
-            proc_: ps.as_ref().map(|p| p.gpu.clone()),
-            now: fmt_v(pick(&s.gpu, f.gpu.as_ref().map(|g| g.util).unwrap_or(f32::NAN)), "%"),
-            proc_now: String::new(),
-        },
-        Chart {
-            title: "network",
-            sub: format!("{ifname} ↓"),
-            max: paint::max_of(&net_down, 0.01) * 1.15,
-            proc_: None,
-            now: fmt_v(pick(&net_down, f.net_of(&ifname).map(|p| p.down).unwrap_or(f32::NAN)), "MB/s"),
-            total: net_down.clone(),
-            proc_now: String::new(),
-        },
-        Chart {
-            title: "disk",
-            sub: "read + write".into(),
-            max: paint::max_of(&s.disk, 0.01) * 1.15,
-            proc_: ps.as_ref().map(|p| p.disk.clone()),
-            now: fmt_v(pick(&s.disk, f.dr + f.dw), "MB/s"),
-            total: s.disk.clone(),
-            proc_now: String::new(),
+        row(
+            "Memory",
+            gib(value(&mem, f.mem)),
+            own(sel.as_ref().map(|r| format::kib(r.rss_kb as f64))),
+            t.prism[1],
+            mem,
+            mine(ps.as_ref().map(|p| p.mem.clone()), mem_max),
+            mem_max,
+        ),
+        Row {
+            who: "at most".into(),
+            second: Some(up),
+            ..row("Network", with(f1(value(&down, net.map(|p| p.down).unwrap_or(f32::NAN))), " MB/s"), if gone { String::new() } else { f1(most) }, t.prism[2], down, None, net_max)
         },
     ];
-    let units = ["%", "G", "%", "MB/s", "MB/s"];
-    for (c, unit) in charts.iter_mut().zip(units) {
-        let has = c.proc_.as_ref().is_some_and(|p| p.iter().any(|v| v.is_finite() && *v > 0.02));
-        if !has {
-            c.proc_ = None;
+    if has_gpu {
+        rows.push(row(
+            "Graphics",
+            whole(value(&gpu, gpu_now)),
+            own(sel.as_ref().map(|r| with(f1(r.gpu), "%"))),
+            t.prism[3],
+            gpu,
+            mine(ps.as_ref().map(|p| p.gpu.clone()), 100.0),
+            100.0,
+        ));
+    }
+    rows.push(row(
+        "Disks",
+        with(f1(value(&disk, f.dr + f.dw)), " MB/s"),
+        own(sel.as_ref().map(|r| f1(r.io_rate))),
+        t.prism[4],
+        disk,
+        mine(ps.map(|p| p.disk), disk_max),
+        disk_max,
+    ));
+    rows
+}
+
+/// The battery's level and the draw. On the charger the machine's draw is not known: the draw
+/// row then says what goes into the battery, as its quieter line.
+fn battery_rows(app: &AmApp, m: &Moment, h: f32, t: &Theme) -> Vec<Row> {
+    let Some(ps) = m.pseries.clone() else { return Vec::new() };
+    let hold = |v: &[f32]| {
+        let mut v = v.to_vec();
+        bridge(&mut v, (crate::history::HOLE / m.win.step) as usize);
+        v
+    };
+    let (level, draw, charge) = (hold(&ps.level), hold(&ps.draw), hold(&ps.charge));
+    let p = m.power.as_ref();
+    // in a hole wider than a bucket the nearest sample is not of this moment
+    let known = m.live || at(&level, m.idx).is_finite();
+    let p = p.filter(|_| known);
+    let now = |series: &[f32], live: Option<f32>| if m.live { live.unwrap_or(f32::NAN) } else { at(series, m.idx) };
+    let (w, into) = (now(&draw, p.and_then(|p| p.draw())), now(&charge, p.and_then(|p| p.charge_rate())));
+    let who = match p.map(|p| (p.status, p.plugged())) {
+        Some((BatStatus::Discharging, _)) => "on battery",
+        Some((_, true)) => "on the charger",
+        _ => "",
+    };
+    let (draw_who, draw_own) = if w.is_finite() {
+        match average_since_unplug(app, m.t) {
+            Some((avg, true)) => ("since unplugged", watts(avg)),
+            Some((avg, false)) => ("on average", watts(avg)),
+            None => ("", String::new()),
         }
-        c.proc_now = match &c.proc_ {
-            Some(p) => {
-                let v = if live {
-                    sel.as_ref()
-                        .map(|r| match c.title {
-                            "cpu" => r.cpu / ncpu,
-                            "memory" => r.rss_kb as f32 / 1_048_576.0,
-                            "gpu" => r.gpu,
-                            "disk" => r.io_rate,
-                            _ => f32::NAN,
-                        })
-                        .unwrap_or(f32::NAN)
+    } else if into.is_finite() {
+        ("into the battery", watts(into))
+    } else {
+        ("", String::new())
+    };
+    let max = paint::max_of(&draw, 0.0).max(paint::max_of(&charge, 0.0)) * 1.12;
+    let row = |name, value, who: &str, own, total, second, max| Row { name, value, who: who.into(), own, color: t.fg, total, second, mine: None, max, h, cores: None };
+    vec![
+        row("Battery", whole(now(&level, p.map(|p| p.level))), who, String::new(), level, None, 100.0),
+        row("Draw", watts(w), draw_who, draw_own, draw, Some(charge), max.max(14.0)),
+    ]
+}
+
+fn watts(w: f32) -> String {
+    if w.is_finite() { format!("{} W", format::watts(w as f64)) } else { "—".into() }
+}
+
+/// The average draw of the time on battery up to `t`; false when it began before the record.
+fn average_since_unplug(app: &AmApp, t: f64) -> Option<(f32, bool)> {
+    let h = app.hist.read().ok()?;
+    let frames = h.power();
+    let frames = &frames[..frames.partition_point(|f| f.t <= t)];
+    let s = power::since_unplug(frames)?;
+    let u = power::usage(frames, s.start, s.end.unwrap_or(t));
+    (u.on_battery >= 60.0).then(|| ((u.spent_wh / (u.on_battery / 3600.0)) as f32, !s.from_data_start))
+}
+
+fn label(r: &Row, w: f32, gap: f32, on: Option<bool>, cx: &mut Context<AmApp>) -> Div {
+    let t = theme(cx).clone();
+    let name = div().id(r.name).child(r.name);
+    let name = match on {
+        // every core, or all together
+        Some(on) => name
+            .cursor_pointer()
+            .when(on, |d| d.text_color(t.fg))
+            .hover(move |s| s.text_color(t.strong))
+            .tooltip(|_, cx| kit::tooltip("Every core, or all together", cx))
+            .on_click(cx.listener(|app, _, window, cx| app.apply(Action::EveryCore, window, cx))),
+        None => name,
+    };
+    let line = || div().flex().justify_between().gap(px(8.)).whitespace_nowrap();
+    div()
+        .w(px(w))
+        .flex_none()
+        .pr(px(gap))
+        .child(
+            line()
+                .mt(px(3.))
+                .h(px(17.))
+                .text_size(px(13.))
+                .line_height(px(17.))
+                .text_color(t.fg_muted)
+                .child(name)
+                .child(mono(r.value.clone(), 12., cx).relative().top(px(1.)).line_height(px(17.)).text_color(t.strong)),
+        )
+        .child(
+            line()
+                .mt(px(1.))
+                .h(px(15.))
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .child(kit::clipped(r.who.clone(), t.subtle).flex_1())
+                .child(mono(r.own.clone(), 11., cx).flex_none().line_height(px(15.)).text_color(t.fg)),
+        )
+}
+
+/// `keep` the values up to the cursor, or those from it on.
+fn part(v: &[f32], idx: usize, before: bool) -> Vec<f32> {
+    v.iter().enumerate().map(|(i, x)| if (before && i <= idx) || (!before && i >= idx) { *x } else { f32::NAN }).collect()
+}
+
+fn plot(r: Row, idx: usize, frac: f32, t: &Theme) -> Div {
+    let (bg, rest, dark, white) = (t.bg, t.line_2, t.line_3, t.strong);
+    let future = idx + 1 < r.total.len();
+    let p = plot_of(r.h);
+    let (past, after) = (part(&r.total, idx, true), part(&r.total, idx, false));
+    let second = r.second.as_ref().map(|v| part(v, idx, true));
+    let mine = r.mine.as_ref().map(|v| part(v, idx, true));
+    div().flex_1().min_w_0().border_b_1().border_color(t.line).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                if let Some(cores) = &r.cores {
+                    paint::cores(window, &b, cores, idx, r.color, dark);
                 } else {
-                    at(p, idx)
-                };
-                format!("{sel_name} {}", fmt_v(v, unit))
-            }
-            None => format!("{sel_name} —"),
+                    paint::area(window, &b, &past, r.max, p, alpha(r.color, 0.07));
+                    if future {
+                        paint::line(window, &b, &after, r.max, p, rest, 1.5);
+                    }
+                    if let Some(v) = &second {
+                        paint::line(window, &b, v, r.max, p, paint::over(bg, r.color, 0.45), 1.);
+                    }
+                    paint::lit_line(window, &b, &past, r.max, p, (r.color, bg), 1.5, frac);
+                }
+                if let Some(v) = &mine {
+                    paint::line(window, &b, v, r.max, p, white, 1.25);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+// ── jobs ──────────────────────────────────────────────────────────────────
+
+/// A line in the lanes, from `x0` to `x1` of the width.
+#[derive(Clone, Debug, PartialEq)]
+struct Span {
+    x0: f32,
+    x1: f32,
+    name: String,
+    /// White: it goes on at the cursor, or it is about memory.
+    on: bool,
+    /// Off, asleep, not measured.
+    blank: bool,
+    /// Who gets a lane first.
+    rank: u8,
+}
+
+/// Where a span went: its lane (`None`: the name has no room, the line stays) and whether the
+/// name sits against the right edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    lane: Option<usize>,
+    right: bool,
+}
+
+/// Give every span a lane where neither its line nor its name (`name_w`, as wide as the
+/// plot is 1) meets another.
+fn place(spans: &[Span], name_w: &[f32], lanes: usize) -> Vec<Place> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|&a, &b| spans[a].rank.cmp(&spans[b].rank).then(spans[a].x0.total_cmp(&spans[b].x0)));
+    let mut taken: Vec<Vec<(f32, f32)>> = vec![Vec::new(); lanes];
+    let mut out = vec![Place { lane: None, right: false }; spans.len()];
+    for i in order {
+        let (s, w) = (&spans[i], name_w[i]);
+        let right = s.x0 + w > 1.0;
+        let x = if right { 1.0 - w } else { s.x0 };
+        let (from, to) = (x.min(s.x0), s.x1.max(x + w));
+        let lane = taken.iter().position(|l| l.iter().all(|&(a, b)| to <= a || from >= b));
+        if let Some(l) = lane {
+            taken[l].push((from, to));
+        }
+        out[i] = Place { lane, right };
+    }
+    out
+}
+
+/// Where a time sits in the plots: a bucket is drawn at its end.
+fn frac_of(w: &TimeWindow, t: f64) -> f32 {
+    ((t - w.t_of(0)) / w.step / (w.n.max(2) - 1) as f64) as f32
+}
+
+fn spans(events: &[Event], blanks: &[Blank], w: &TimeWindow, now: f64, cursor: Option<f64>, host: &str, min_w: f32) -> Vec<Span> {
+    // (from, to, name, kind, goes on)
+    let mut runs: Vec<(f64, f64, String, EventKind)> = Vec::new();
+    let mut last: std::collections::HashMap<String, usize> = Default::default();
+    for e in events.iter().filter(|e| e.t <= now) {
+        let (name, end) = (event_words(e), event_t(e).min(now));
+        // the same again right after: one line
+        if let Some(&i) = last.get(&name)
+            && e.t - runs[i].1 <= w.span() * 0.005
+        {
+            runs[i].1 = runs[i].1.max(end);
+            continue;
+        }
+        last.insert(name.clone(), runs.len());
+        runs.push((e.t, end, name, e.kind));
+    }
+    let here = |a: f64, b: f64| match cursor {
+        Some(t) => a <= t && b > t - w.step,
+        None => b >= now - GOING_ON,
+    };
+    let mut out: Vec<Span> = runs
+        .into_iter()
+        .map(|(a, b, name, kind)| {
+            let running = b >= now - GOING_ON;
+            let long = b - a.max(w.start()) > w.span() * 0.5;
+            let loud = kind == EventKind::Warn && name == "memory was short" || kind == EventKind::Err && name.starts_with("the kernel");
+            let rank = match kind {
+                _ if loud => 1,
+                EventKind::Run if long => 4,
+                EventKind::Run if running => 0,
+                EventKind::Run => 2,
+                _ => 5,
+            };
+            let (x0, x1) = (frac_of(w, a).clamp(0.0, 1.0 - min_w), if running { 1.0 } else { frac_of(w, b).min(1.0) });
+            Span { x0, x1: x1.max(x0 + min_w), name, on: loud || here(a, b), blank: false, rank }
+        })
+        .collect();
+    // before the first frame there never was a record: that is no news
+    for b in blanks.iter().filter(|b| !(b.open && b.kind == BlankKind::Unmeasured) && b.t1 - b.t0 >= w.span() * 0.01) {
+        let (x0, x1) = (frac_of(w, b.t0).clamp(0.0, 1.0 - min_w), frac_of(w, b.t1).min(1.0));
+        let name = match b.kind {
+            BlankKind::Off => b.words(host),
+            BlankKind::Asleep => "asleep".into(),
+            BlankKind::Unmeasured => "not measured".into(),
         };
+        out.push(Span { x0, x1: x1.max(x0 + min_w), name, on: cursor.is_some_and(|t| b.t0 <= t && b.t1 > t - w.step), blank: true, rank: 3 });
+    }
+    out
+}
+
+// ── ticks ─────────────────────────────────────────────────────────────────
+
+/// Round times of the range: (where, text).
+fn ticks(w: &TimeWindow, range: RangeKind) -> Vec<(f32, String)> {
+    let (t0, t1) = (w.t_of(0), w.end);
+    let mut out = Vec::new();
+    let mut day = format::local_midnight(t0);
+    while day <= t1 {
+        let next = format::local_midnight(day + 36.0 * 3600.0);
+        if range == RangeKind::D7 {
+            out.push((day, format::clock(day, ClockFmt::DayHm).chars().take(3).collect::<String>()));
+        } else {
+            let every = match range {
+                RangeKind::M5 => 60.0,
+                RangeKind::H1 => 600.0,
+                _ => 3.0 * 3600.0,
+            };
+            let first = ((t0 - day) / every).ceil().max(0.0);
+            let mut t = day + first * every;
+            while t <= t1 && t < next {
+                out.push((t, format::clock(t, ClockFmt::Hm)));
+                t += every;
+            }
+        }
+        if next <= day {
+            break;
+        }
+        day = next;
+    }
+    out.into_iter().filter(|(t, _)| *t >= t0).map(|(t, s)| (frac_of(w, t), s)).collect()
+}
+
+// ── the block ─────────────────────────────────────────────────────────────
+
+fn text_w(window: &Window, text: &str, family: &gpui::SharedString, size: f32) -> f32 {
+    let run = TextRun { len: text.len(), font: font(family.clone()), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    f32::from(window.text_system().shape_line(text.to_string().into(), px(size), &[run], None).width)
+}
+
+/// The moment a pointer at `f` of the width means; `None` for now.
+fn pointed(w: &TimeWindow, f: f32) -> Option<f64> {
+    let i = (f * (w.n - 1) as f32).round() as usize;
+    (f <= 0.985 && i < w.n - 1).then(|| w.t_of(i))
+}
+
+pub fn render(app: &mut AmApp, m: &Moment, window: &mut Window, cx: &mut Context<AmApp>) -> AnyElement {
+    let t = theme(cx).clone();
+    let (idx, frac) = (m.idx, m.frac());
+    let gone = app.gone(m);
+    let battery = m.pseries.is_some();
+    let row_h = if battery {
+        34.
+    } else if app.widths.wide {
+        42.
+    } else {
+        38.
+    };
+    let (label_w, label_gap) = if app.widths.mid { (134., 12.) } else { (150., 18.) };
+
+    let mut rows = load_rows(app, m, gone.is_some(), row_h, &t);
+    if app.s.boxes.bat {
+        rows.extend(battery_rows(app, m, row_h, &t));
     }
 
-    // ── labels column + chart column ──
-    let mut labels = div().w(px(LABEL_W)).flex_none().flex().flex_col();
-    let mut plots = div().id("plots").flex_1().min_w_0().flex().flex_col().relative().cursor_crosshair();
-    for c in charts {
-        labels = labels.child(
-            div()
-                .h(px(ROW_H + 1.))
-                .border_t_1()
-                .border_color(t.line)
-                .pr(px(12.))
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_end()
-                        .child(div().font_family(t.font_sans.clone()).font_weight(FontWeight::MEDIUM).text_size(px(12.)).child(c.title))
-                        .child(mono(c.now.clone(), 12., cx).font_weight(FontWeight::MEDIUM)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(mono(c.sub.clone(), 9.5, cx).text_color(t.fg_muted).flex_none())
-                        .child(mono(c.proc_now.clone(), 9.5, cx).text_color(t.accent).overflow_hidden().text_ellipsis()),
-                ),
-        );
-        let (total, mx, pr) = (c.total, c.max, c.proc_);
-        let (line, area, ctx, accent, fg) = (t.line, t.area, t.ctx, t.accent, t.fg);
-        let label_y =
-            pr.as_ref().and_then(|p| p.iter().rev().find(|v| v.is_finite()).copied()).map(|v| (4.0 + 34.0 - (v / mx).clamp(0.0, 1.0) * 34.0 - 4.0).max(9.0));
-        plots = plots.child(
-            div()
-                .h(px(ROW_H + 1.))
-                .border_t_1()
-                .border_color(t.line)
-                .relative()
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |b, _, window, _| {
-                            let plot = Plot { top: 4.0, height: 34.0 };
-                            paint::hline(window, &b, 38.0, line, false);
-                            paint::hline(window, &b, 21.0, alpha(line, 0.6), true);
-                            paint::area(window, &b, &total, mx, plot, area);
-                            paint::line(window, &b, &total, mx, plot, ctx, 1.5);
-                            if let Some(p) = &pr {
-                                paint::line(window, &b, p, mx, plot, accent, 1.8);
-                            }
-                            paint::vline(window, &b, frac, alpha(fg, 0.8));
-                        },
-                    )
-                    .size_full(),
-                )
-                .when_some(label_y, |d, y| {
-                    d.child(div().absolute().right(px(4.)).top(px(y - 9.0)).child(mono(sel_name.clone(), 9.5, cx).text_color(t.accent)))
-                }),
-        );
+    // ── curves, and where the cursor crosses them ──
+    let mut top = TOP;
+    let mut dots: Vec<(f32, Hsla)> = Vec::new();
+    let mut curves = div().flex().flex_col();
+    for r in rows {
+        let v = at(&r.total, idx);
+        if r.cores.is_none() && v.is_finite() {
+            dots.push((top + plot_of(r.h).y(v, r.max), r.color));
+        }
+        top += r.h;
+        let on = (r.name == "Processor").then_some(app.s.every_core);
+        curves = curves.child(div().h(px(r.h)).flex().child(label(&r, label_w, label_gap, on, cx)).child(plot(r, idx, frac, &t)));
     }
-    if app.s.boxes.bat
-        && let Some(ps) = m.pseries.clone()
-    {
-        let (l, p) = battery_rows(m, &ps, cx);
-        labels = labels.children(l);
-        plots = plots.children(p);
-    }
+
     let probe = app.chart_probe.clone();
-    let mouse = app.s.display.mouse;
-    plots = plots.child(paint::bounds_probe(probe.clone())).when(mouse, |d| {
-        let p1 = probe.clone();
-        let p2 = probe.clone();
-        d.on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
-            if let Some(f) = paint::frac_x(&p1, ev.position.x) {
-                let w = app.window_now();
-                let i = (f * (w.n - 1) as f32).round() as usize;
-                let t = w.t_of(i);
-                if app.hover != Some(t) {
-                    app.hover = Some(t);
-                    cx.notify();
-                }
-            }
-        }))
-        .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
-            if !*hovered && app.hover.is_some() {
-                app.hover = None;
-                cx.notify();
-            }
-        }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                if let Some(f) = paint::frac_x(&p2, ev.position.x) {
-                    let w = app.window_now();
-                    let i = (f * (w.n - 1) as f32).round() as usize;
-                    app.cursor = if i >= w.n - 1 { None } else { Some(w.t_of(i)) };
-                    app.hover = None;
-                    cx.notify();
-                }
-            }),
-        )
-    });
     if let Some(b) = probe.get() {
         app.chart_w.set(f32::from(b.size.width));
     }
     let width = app.chart_w.get().max(100.0);
 
-    // ── event lane ──
-    let events = app
-        .hist
-        .read()
-        .map(|h| {
-            let mut ev = h.events_in(&m.win);
-            if m.pseries.is_some() {
-                // plug / unplug, 20 % / 10 %, each suspend with its drain, from the samples;
-                // the generic resume mark gives way to the "slept …" one
-                let derived = power::events(h.power(), m.win.start(), m.win.end + 1.0);
-                ev.retain(|e| !(e.text == "resume from suspend" && derived.iter().any(|d| d.text.starts_with("slept") && (d.t - e.t).abs() < 60.0)));
-                ev.extend(derived);
-            }
-            ev
-        })
-        .unwrap_or_default();
-    let near = (n as f32 / 60.0).max(1.0);
-    // three lanes of labels; what does not fit becomes a tick under them
-    let mut lane_end = [-1e9f32; 3];
-    let mut placed: Vec<(f32, usize, bool, String, gpui::Hsla, gpui::Hsla, f64)> = Vec::new();
-    let mut evs: Vec<_> = events.iter().filter_map(|e| m.win.index(e.t).map(|i| (i, e))).collect();
-    evs.sort_by_key(|(i, _)| *i);
-    for (i, e) in evs {
-        let fx = if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 };
-        let x = fx * width;
-        let flip = x > width - 190.0;
-        let wpx = e.text.chars().count() as f32 * 6.2 + 18.0;
-        let x0 = if flip { x - wpx } else { x };
-        let lane = lane_end.iter().position(|end| x0 > end + 6.0);
-        let (lane, text) = match lane {
-            Some(l) => {
-                lane_end[l] = x0 + wpx;
-                (l, e.text.clone())
-            }
-            None => (2, String::new()),
-        };
-        let c = match e.kind {
-            EventKind::Err => t.err,
-            EventKind::Warn => t.warn,
-            EventKind::Info => t.info,
-            EventKind::Run => t.fg_muted,
-        };
-        let tc = if (i as f32 - idx as f32).abs() <= near { t.fg } else { t.fg_muted };
-        placed.push((fx, lane, flip, text, c, tc, e.t));
+    // ── jobs ──
+    let mut events = app.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
+    // a suspend is a stretch without data, not a job
+    events.retain(|e| !(e.kind == EventKind::Info && (e.text == crate::history::ASLEEP || e.text == "resume from suspend")));
+    if battery && let Ok(h) = app.hist.read() {
+        // plug / unplug and 20 % / 10 %; the suspends among them are stretches too
+        events.extend(power::events(h.power(), m.win.start(), m.win.end + 1.0).into_iter().filter(|e| !e.text.starts_with("slept")));
+        events.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
-    let lane = div().relative().h(px(38.)).ml(px(LABEL_W)).children(placed.into_iter().enumerate().map(|(k, (fx, lane, flip, text, c, tc, et))| {
-        if text.is_empty() {
-            // no room for a label: a tick above the lanes, not a marker over other labels
-            return div()
-                .id(("event", k))
-                .absolute()
-                .top(px(-6.))
-                .h(px(3.))
-                .w(px(2.))
-                .left(relative(fx))
-                .bg(c)
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.cursor = Some(et);
-                    app.hover = None;
-                    cx.notify();
-                }));
-        }
-        let mut b = div()
-            .id(("event", k))
-            .absolute()
-            .top(px(lane as f32 * 13.0))
-            .h(px(13.))
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .whitespace_nowrap()
-            .font_family(t.font_mono.clone())
-            .text_size(px(10.))
-            .text_color(tc)
-            .cursor_pointer();
-        b = if flip {
-            b.right(relative(1.0 - fx)).pr(px(6.)).border_r_1().border_color(c).child(text).child(div().size(px(5.)).bg(c))
+    let host = m.snap.as_ref().map(|s| s.machine.host.clone()).unwrap_or_default();
+    let lanes = if matches!(app.s.range, RangeKind::M5 | RangeKind::H1) { 2 } else { 3 };
+    let spans = spans(&events, &app.blanks(m), &m.win, m.now, (!m.live).then_some(m.t), &host, 2.0 / width);
+    let widths: Vec<f32> = spans.iter().map(|s| (text_w(window, &s.name, &t.font_sans, 12.) + 12.) / width).collect();
+    let places = place(&spans, &widths, lanes);
+    let jobs = div().relative().h(px(lanes as f32 * LANE_H + 2.)).ml(px(label_w)).children(spans.into_iter().zip(places).flat_map(|(s, p)| {
+        let y = p.lane.unwrap_or(0) as f32 * LANE_H;
+        let line = if s.blank {
+            t.line_2
+        } else if s.on {
+            t.strong
         } else {
-            b.left(relative(fx)).pl(px(6.)).border_l_1().border_color(c).child(div().size(px(5.)).bg(c)).child(text)
+            t.line_3
         };
-        b.on_click(cx.listener(move |app, _, _, cx| {
-            app.cursor = Some(et);
-            app.hover = None;
-            cx.notify();
-        }))
+        let ink = if s.on {
+            t.strong
+        } else if s.blank {
+            t.subtle
+        } else {
+            t.fg_muted
+        };
+        let bar = div().absolute().top(px(y + 16.)).h(px(1.)).left(relative(s.x0)).w(relative(s.x1 - s.x0)).bg(line);
+        let name = p.lane.map(|_| {
+            let name = div().absolute().top(px(y)).text_size(px(12.)).line_height(px(15.)).whitespace_nowrap().text_color(ink).child(s.name);
+            if p.right { name.right_0() } else { name.left(relative(s.x0)) }
+        });
+        std::iter::once(bar).chain(name)
     }));
 
-    // ── ticks + cursor label ──
-    let fmt = app.s.range.clock();
-    let mut ticks = div().relative().h(px(18.)).ml(px(LABEL_W)).border_t_1().border_color(t.line);
-    for j in 0..7 {
-        let i = (j as f32 * (n - 1) as f32 / 6.0).round() as usize;
-        let text = format::clock(m.win.t_of(i), fmt);
-        let w = text.chars().count() as f32 * 5.8;
-        let x = i as f32 / (n - 1).max(1) as f32 * width;
-        let left = match j {
-            0 => x,
-            6 => x - w,
-            _ => x - w / 2.0,
-        };
-        ticks = ticks.child(div().absolute().top(px(3.)).left(px(left)).child(mono(text, 9.5, cx).text_color(t.fg_muted)));
-    }
-    let cur_text = format::clock(m.t, fmt);
-    let cw = cur_text.chars().count() as f32 * 6.0 + 12.0;
-    let cl = (frac * width - cw / 2.0).clamp(0.0, (width - cw).max(0.0));
-    ticks = ticks.child(
-        div()
-            .absolute()
-            .top(px(-1.))
-            .left(px(cl))
-            .px(px(6.))
-            .py(px(2.))
-            .bg(t.fg)
-            .text_color(t.bg)
-            .child(mono(cur_text, 10., cx).font_weight(FontWeight::MEDIUM)),
-    );
-
-    // ── scrubber ──
-    let sp = app.slider_probe.clone();
-    let (sp1, sp2) = (sp.clone(), sp.clone());
-    let scrub = move |app: &mut AmApp, x: gpui::Pixels, probe: &super::Probe| {
-        if let Some(f) = paint::frac_x(probe, x) {
-            let w = app.window_now();
-            let i = (f * (w.n - 1) as f32).round() as usize;
-            app.cursor = if i >= w.n - 1 { None } else { Some(w.t_of(i)) };
-            app.hover = None;
+    // ── ticks, and the time at the cursor's foot ──
+    let now = if m.live && !app.paused { "now".to_string() } else { format::clock(m.t, app.s.range.clock()) };
+    let now_w = text_w(window, &now, &t.font_mono, 11.);
+    let x = frac * width;
+    let mut scale = div().relative().h(px(TICKS_H)).ml(px(label_w));
+    for (f, text) in ticks(&m.win, app.s.range) {
+        let w = text_w(window, &text, &t.font_mono, 11.);
+        let left = f * width - w / 2.;
+        let near = (f - frac).abs() <= 0.055 || (f * width - x).abs() < (w + now_w) / 2. + 8.;
+        if near || left < 0. || left + w > width + 8. {
+            continue;
         }
+        scale = scale.child(mono(text, 11., cx).absolute().top(px(1.)).left(px(left)).line_height(px(18.)).text_color(t.subtle));
+    }
+    let foot = mono(now, 11., cx).absolute().bottom(px(-1.)).line_height(px(18.)).bg(t.bg).text_color(t.strong);
+    let foot = if frac > 0.95 {
+        foot.pl(px(6.)).left(px(x + 4. - now_w - 6.))
+    } else if frac < 0.05 {
+        foot.px(px(6.)).left(px(x - 4.))
+    } else {
+        foot.px(px(6.)).left(px(x - now_w / 2. - 6.))
     };
-    let (accent, line) = (t.accent, t.line);
-    let slider = div()
-        .id("scrubber")
-        .h(px(20.))
-        .ml(px(LABEL_W))
-        .relative()
-        .cursor_pointer()
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    let mid = f32::from(b.size.height) / 2.0;
-                    paint::hline(window, &b, mid, line, false);
-                    let x = b.origin.x + b.size.width * frac;
-                    window.paint_quad(gpui::fill(
-                        gpui::Bounds { origin: gpui::point(x - px(5.), b.origin.y + px(mid - 5.0)), size: gpui::size(px(10.), px(10.)) },
-                        accent,
-                    ));
-                },
-            )
-            .size_full(),
-        )
-        .child(paint::bounds_probe(sp))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                scrub(app, ev.position.x, &sp1);
-                cx.notify();
-            }),
-        )
-        .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                scrub(app, ev.position.x, &sp2);
-                cx.notify();
+
+    // ── the cursor over everything ──
+    let mouse = app.s.display.mouse;
+    let (white, bg) = (t.strong, t.bg);
+    let drag = app.time_drag.clone();
+    let (me, held, bounds) = (cx.entity().downgrade(), drag.clone(), probe.clone());
+    let cursor = canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let x = (b.origin.x + px(x)).floor();
+            let line = gpui::Bounds { origin: point(x, b.origin.y), size: gpui::size(px(1.), b.size.height - px(19.)) };
+            window.paint_quad(gpui::fill(line, alpha(white, 0.5)));
+            for (y, color) in dots {
+                paint::dot(window, point(x + px(0.5), b.origin.y + px(y)), color, bg);
             }
-        }));
+            // a drag goes on wherever the pointer is
+            if held.get() {
+                let release = held.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble || !held.get() {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        held.set(false);
+                    } else if let Some(f) = paint::frac_x(&bounds, ev.position.x) {
+                        let _ = me.update(cx, |app, cx| {
+                            app.cursor = pointed(&app.window_now(), f);
+                            app.hover = None;
+                            cx.notify();
+                        });
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, _, _, _| release.set(false));
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    let time = div()
+        .id("time")
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(SIDE + label_w))
+        .right(px(SIDE))
+        .child(paint::bounds_probe(probe.clone()))
+        .child(cursor)
+        .child(foot)
+        .when(mouse, |d| {
+            let (p1, p2) = (probe.clone(), probe);
+            let (d1, d2) = (drag.clone(), drag);
+            d.cursor_crosshair()
+                .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
+                    if d1.get() {
+                        return;
+                    }
+                    if let Some(f) = paint::frac_x(&p1, ev.position.x) {
+                        let w = app.window_now();
+                        // at the right edge: now, unless that would only show the pinned moment
+                        let over = pointed(&w, f).or(app.cursor.map(|_| w.end));
+                        if app.hover != over {
+                            app.hover = over;
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                    if !*hovered && app.hover.is_some() {
+                        app.hover = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                        if let Some(f) = paint::frac_x(&p2, ev.position.x) {
+                            app.cursor = pointed(&app.window_now(), f);
+                            app.hover = None;
+                            d2.set(true);
+                            cx.notify();
+                        }
+                    }),
+                )
+        });
 
     div()
         .relative()
-        .pt(px(8.))
-        .px(px(16.))
         .flex_none()
-        .flex()
-        .flex_col()
-        .child(lane)
-        .child(div().flex().child(labels).child(plots))
-        .child(ticks)
-        .child(slider)
+        .pt(px(TOP))
+        .px(px(SIDE))
+        .border_b_1()
+        .border_color(t.line)
+        .child(curves)
+        .child(jobs)
+        .child(scale)
+        .child(time)
         .into_any_element()
 }
 
-/// The battery's two rows: (label cells, plot cells).
-fn battery_rows(m: &Moment, ps: &PowerSeries, cx: &mut Context<AmApp>) -> (Vec<gpui::Div>, Vec<gpui::Div>) {
-    let t = theme(cx).clone();
-    let (n, idx, frac, live) = (m.win.n, m.idx, m.frac(), m.live);
-    let p = m.power.clone();
-    let lvl_now = if live { p.as_ref().map(|p| p.level).unwrap_or(f32::NAN) } else { Some(at(&ps.level, idx)).filter(|v| v.is_finite()).or(p.as_ref().map(|p| p.level)).unwrap_or(f32::NAN) };
-    let (draw_now, charge_now) = if live {
-        (p.as_ref().and_then(|p| p.draw()).unwrap_or(f32::NAN), p.as_ref().and_then(|p| p.charge_rate()).unwrap_or(f32::NAN))
-    } else {
-        (at(&ps.draw, idx), at(&ps.charge, idx))
-    };
-    let state = if p.is_none() && m.pgap.is_some_and(|g| g.asleep) { Some("asleep") } else { None }.or(p.as_ref().map(|p| match p.status {
-        BatStatus::Discharging => "on battery",
-        BatStatus::Charging => "charging",
-        _ if p.plugged() => "on charger",
-        _ => "",
-    }));
-    let (w_now, w_what) = if draw_now.is_finite() {
-        (format!("{} W", format::watts(draw_now as f64)), "draw")
-    } else if charge_now.is_finite() {
-        (format!("{} W", format::watts(charge_now as f64)), "charge in")
-    } else {
-        ("—".to_string(), "")
-    };
-    let cell = |title: &'static str, now: String, sub: String, right: String, right_c: gpui::Hsla| {
-        div()
-            .h(px(ROW_H + 1.))
-            .border_t_1()
-            .border_color(t.line)
-            .pr(px(12.))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(2.))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_end()
-                    .child(div().font_family(t.font_sans.clone()).font_weight(FontWeight::MEDIUM).text_size(px(12.)).child(title))
-                    .child(mono(now, 12., cx).font_weight(FontWeight::MEDIUM)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap(px(6.))
-                    .child(mono(sub, 9.5, cx).text_color(t.fg_muted).flex_none())
-                    .child(mono(right, 9.5, cx).text_color(right_c).overflow_hidden().text_ellipsis()),
-            )
-    };
-    let labels = vec![
-        cell("battery", if lvl_now.is_finite() { format!("{}%", lvl_now.round() as i32) } else { "—".into() }, "level".into(), state.unwrap_or("").into(), t.fg_muted),
-        cell("power", w_now, "draw · charge".into(), w_what.into(), if w_what == "draw" { t.fg_muted } else { t.ok }),
-    ];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // where a time sits on the chart (buckets are drawn at their end time)
-    let t0 = m.win.t_of(0);
-    let step = m.win.step;
-    let fx = move |tt: f64| (((tt - t0) / step) / (n - 1).max(1) as f64) as f32;
-    let plugged = ps.plugged.clone();
-    let band = move |window: &mut gpui::Window, b: &gpui::Bounds<gpui::Pixels>, c: gpui::Hsla| {
-        let w = f32::from(b.size.width);
-        let cw = w / (n - 1).max(1) as f32;
-        for (i, on) in plugged.iter().enumerate() {
-            if *on {
-                let x = (i as f32 / (n - 1).max(1) as f32 * w - cw / 2.0).max(0.0);
-                window.paint_quad(gpui::fill(gpui::Bounds { origin: gpui::point(b.origin.x + px(x), b.origin.y), size: gpui::size(px(cw.min(w - x)), b.size.height) }, c));
-            }
-        }
-    };
-    // the level while on the charger, drawn over the battery line in the "ok" colour
-    let on_charger: Vec<f32> =
-        (0..n).map(|i| if ps.plugged[i] || ps.plugged.get(i + 1).copied().unwrap_or(false) { ps.level[i] } else { f32::NAN }).collect();
-    let (line, area, ctx, fg, ok) = (t.line, t.area, t.ctx, t.fg, t.ok);
-    let tint = alpha(ok, 0.10);
-    let plot = Plot { top: 4.0, height: 34.0 };
-    let (level, gaps, band1, band2) = (ps.level.clone(), ps.gaps.clone(), band.clone(), band);
-    let level_row = div().h(px(ROW_H + 1.)).border_t_1().border_color(t.line).relative().child(
-        canvas(
-            |_, _, _| {},
-            move |b, _, window, _| {
-                band1(window, &b, tint);
-                paint::hline(window, &b, 38.0, line, false);
-                paint::hline(window, &b, 21.0, alpha(line, 0.6), true);
-                paint::area(window, &b, &level, 100.0, plot, area);
-                paint::line(window, &b, &level, 100.0, plot, ctx, 1.5);
-                paint::line(window, &b, &on_charger, 100.0, plot, ok, 1.8);
-                for g in &gaps {
-                    // the level drop across a hole stays visible, dashed
-                    let y = |l: f32| plot.top + plot.height - (l / 100.0).clamp(0.0, 1.0) * plot.height;
-                    paint::dashed(window, &b, (fx(g.t0), y(g.l0)), (fx(g.t1), y(g.l1)), ctx);
-                }
-                paint::vline(window, &b, frac, alpha(fg, 0.8));
-            },
-        )
-        .size_full(),
-    );
-    let (draw, charge, gaps) = (ps.draw.clone(), ps.charge.clone(), ps.gaps.clone());
-    let mx = paint::max_of(&draw, 1.0).max(paint::max_of(&charge, 1.0)) * 1.15;
-    let mut sleep_labels: Vec<(f32, String)> = Vec::new();
-    for g in &ps.gaps {
-        let (a, b) = (fx(g.t0).max(0.0), fx(g.t1).min(1.0));
-        if b - a > 0.08 {
-            let text = match (g.asleep, g.sleep_w) {
-                (true, Some(w)) => format!("asleep · {} W", format::watts(w)),
-                (true, None) => "asleep".to_string(),
-                _ => "no data".to_string(),
-            };
-            sleep_labels.push(((a + b) / 2.0, text));
-        }
+    fn ev(kind: EventKind, t: f64, end: Option<f64>, text: &str) -> Event {
+        Event { t, kind, text: text.into(), end }
     }
-    let power_row = div()
-        .h(px(ROW_H + 1.))
-        .border_t_1()
-        .border_color(t.line)
-        .relative()
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    band2(window, &b, tint);
-                    paint::hline(window, &b, 38.0, line, false);
-                    paint::hline(window, &b, 21.0, alpha(line, 0.6), true);
-                    paint::area(window, &b, &draw, mx, plot, area);
-                    paint::line(window, &b, &draw, mx, plot, ctx, 1.5);
-                    paint::line(window, &b, &charge, mx, plot, ok, 1.5);
-                    for g in &gaps {
-                        // across a suspend: the measured average drain, flat and dashed
-                        if let Some(w) = g.sleep_w {
-                            let y = plot.top + plot.height - ((w as f32) / mx).clamp(0.0, 1.0) * plot.height;
-                            paint::dashed(window, &b, (fx(g.t0), y), (fx(g.t1), y), ctx);
-                        }
-                    }
-                    paint::vline(window, &b, frac, alpha(fg, 0.8));
-                },
-            )
-            .size_full(),
-        )
-        .children(sleep_labels.into_iter().map(|(f, text)| {
-            div().absolute().top(px(6.)).left(relative(f)).child(mono(text, 9.5, cx).text_color(t.fg_muted).ml(px(-30.)))
-        }));
-    (labels, vec![level_row, power_row])
+
+    fn span(x0: f32, x1: f32, rank: u8) -> Span {
+        Span { x0, x1, name: "x".into(), on: false, blank: false, rank }
+    }
+
+    #[test]
+    fn the_sentence_about_a_moment() {
+        use EventKind::*;
+        let v = [
+            ev(Run, 0.0, Some(9000.0), "zen"),
+            ev(Run, 1000.0, Some(1720.0), "cargo test -p x"),
+            ev(Warn, 1500.0, Some(1600.0), "memory was short"),
+            ev(Err, 1590.0, None, "OOM killer: cc1plus (pid 1)"),
+            ev(Run, 5000.0, Some(6000.0), "mpv /films/Low tide.mkv"),
+            ev(Info, 1500.0, None, "unplugged · 40%"),
+        ];
+        let at = |t: f64| went_on(&v, t - 30.0, t, 3600.0);
+        assert_eq!(at(1200.0), ", cargo test was running");
+        assert_eq!(at(1540.0), ", cargo test was running, memory was short");
+        assert_eq!(at(1600.0), ", cargo test was running, memory was short, the kernel stopped cc1plus");
+        assert_eq!(at(3000.0), ", zen was running");
+        assert_eq!(at(5500.0), ", Low tide.mkv was on");
+        assert_eq!(at(9500.0), "");
+    }
+
+    #[test]
+    fn names_never_meet() {
+        // the running one first, then from the left; a third in the same place finds no lane
+        let v = [span(0.10, 0.20, 2), span(0.18, 0.30, 2), span(0.19, 0.21, 2), span(0.9, 1.0, 0)];
+        let p = place(&v, &[0.15; 4], 2);
+        assert_eq!(p[3], Place { lane: Some(0), right: true });
+        assert_eq!((p[0].lane, p[1].lane, p[2].lane), (Some(0), Some(1), None));
+        // a name reaches past a short line, so the next one moves down
+        let p = place(&[span(0.0, 0.01, 2), span(0.1, 0.11, 2)], &[0.2, 0.2], 2);
+        assert_ne!(p[0].lane, p[1].lane);
+    }
+
+    #[test]
+    fn lines_as_long_as_the_jobs() {
+        use EventKind::*;
+        let w = TimeWindow { n: 121, step: 30.0, end: 3630.0 };
+        let now = 3625.0;
+        let v = [
+            ev(Run, 1000.0, Some(1720.0), "cargo test"),
+            ev(Run, 1725.0, Some(1900.0), "cargo test"),
+            ev(Run, 3000.0, Some(now - 1.0), "mpv a.mkv"),
+            ev(Run, 200.0, None, "nix copy"),
+        ];
+        let off = [
+            Blank { t0: 0.0, t1: 100.0, kind: BlankKind::Unmeasured, open: true },
+            Blank { t0: 2000.0, t1: 2900.0, kind: BlankKind::Off, open: false },
+        ];
+        let s = spans(&v, &off, &w, now, None, "forge", 0.003);
+        assert_eq!(s.iter().map(|s| (s.name.as_str(), s.on)).collect::<Vec<_>>(), [("cargo test", false), ("a.mkv", true), ("nix copy", false), ("forge was off", false)]);
+        assert!((s[0].x0 - 970.0 / 3600.0).abs() < 1e-3 && (s[0].x1 - 1870.0 / 3600.0).abs() < 1e-3, "one line for both runs");
+        assert_eq!(s[1].x1, 1.0);
+        assert!((s[2].x1 - s[2].x0 - 0.003).abs() < 1e-5, "a mark without an end is short");
+        let then = spans(&v, &off, &w, now, Some(2500.0), "forge", 0.003);
+        assert_eq!(then.iter().map(|s| s.on).collect::<Vec<_>>(), [false, false, false, true]);
+    }
+
+    #[test]
+    fn ticks_are_round_times() {
+        let end = 1_797_500_000.0;
+        for (range, few, many) in [(RangeKind::M5, 4, 5), (RangeKind::H1, 5, 6), (RangeKind::H24, 7, 8), (RangeKind::D7, 6, 7)] {
+            let (n, step) = range.grid();
+            let v = ticks(&TimeWindow::ending(end, n, step), range);
+            assert!((few..=many).contains(&v.len()), "{range:?} {v:?}");
+            assert!(v.iter().all(|(f, _)| (0.0..=1.0).contains(f)), "{v:?}");
+        }
+        let (n, step) = RangeKind::H1.grid();
+        assert!(ticks(&TimeWindow::ending(end, n, step), RangeKind::H1).iter().all(|(_, s)| s.ends_with('0')));
+    }
+
+    #[test]
+    fn the_right_edge_is_now() {
+        let w = TimeWindow { n: 60, step: 5.0, end: 300.0 };
+        assert_eq!((pointed(&w, 1.0), pointed(&w, 0.99)), (None, None));
+        assert_eq!(pointed(&w, 0.0), Some(w.t_of(0)));
+        assert_eq!(pointed(&w, 0.5), Some(w.t_of(30)));
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!((f1(0.24), f1(25.44), f1(144.4), f1(f32::NAN)), ("0.2".into(), "25.4".into(), "144".into(), "—".into()));
+        assert_eq!((with(f1(f32::NAN), " MB/s"), whole(12.4)), ("—".into(), "12%".into()));
+    }
 }

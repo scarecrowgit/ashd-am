@@ -115,8 +115,10 @@ pub struct AmApp {
     pub table_w: Rc<Cell<f32>>,
     reveal: bool,
     pub chart_probe: Probe,
-    pub slider_probe: Probe,
     pub chart_w: Rc<Cell<f32>>,
+    // history: the pointer drags the time cursor; the stretches without data (charts.rs)
+    pub time_drag: Rc<Cell<bool>>,
+    blanks: charts::BlanksCache,
     dying: Vec<(Instant, ProcRow)>,
     hist_rows: Option<(f64, u64, Arc<Vec<ProcRow>>)>,
     series: Option<(TimeWindow, u64, Arc<SysSeries>)>,
@@ -220,8 +222,9 @@ impl AmApp {
             table_w: Rc::new(Cell::new(0.)),
             reveal: true,
             chart_probe: Rc::new(Cell::new(None)),
-            slider_probe: Rc::new(Cell::new(None)),
             chart_w: Rc::new(Cell::new(1160.0)),
+            time_drag: Rc::new(Cell::new(false)),
+            blanks: Default::default(),
             dying: Vec::new(),
             hist_rows: None,
             series: None,
@@ -678,6 +681,11 @@ impl AmApp {
                     Box_::Hist => bx.hist = !bx.hist,
                     Box_::Bat => bx.bat = !bx.bat,
                 }
+                self.save_settings(cx);
+            }
+            // history
+            Action::EveryCore => {
+                self.s.every_core = !self.s.every_core;
                 self.save_settings(cx);
             }
             Action::IfaceNext => self.iface = self.iface.wrapping_add(1),

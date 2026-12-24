@@ -6,7 +6,10 @@
 //! - `fine` / `coarse`: per-process samples, 2 s for one hour and 10 s for 24 h. Each tier is
 //!   keyframe + delta encoded (most processes are idle, so a delta frame is small).
 //! - `metas`: who each [`Key`] is (pid, command, start time, lifetime).
-//! - `events`: the event lane.
+//! - `events`: what went on (jobs, memory running short, the kernel stopping a process), each
+//!   with a beginning and, where it is known, an end.
+//! - `boots`: when the machine was off, from the system journal. Together with the suspends it
+//!   says why a stretch has no frames, see [`History::blanks`].
 //! - `power_fine` / `power`: battery samples ([`PowerFrame`]), every 2 s for the last hour
 //!   and every 10 s (30 s from `--record-power`) for [`POWER_SPAN`]; empty without a battery.
 //!
@@ -15,7 +18,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use crate::model::{Event, Key, Kind, PowerFrame, ProcRow, SysFrame};
+use crate::format;
+use crate::model::{Event, EventKind, Key, Kind, PowerFrame, ProcRow, SysFrame};
 
 pub const FINE_STEP: f64 = 2.0;
 pub const COARSE_STEP: f64 = 10.0;
@@ -30,6 +34,166 @@ const GROUP_LEN: usize = 30;
 /// Hard cap on remembered process instances (short-lived builds can spawn thousands).
 const MAX_METAS: usize = 40_000;
 const MAX_CMD: usize = 600;
+/// More than this between two frames: nothing was measuring in between. Shorter holes (a slow
+/// interval, the app started again) hold the last value.
+pub const HOLE: f64 = 90.0;
+/// An unexplained rest of a hole shorter than this belongs to the off or asleep time beside it.
+const REST: f64 = 300.0;
+
+/// Why there is nothing to show for a stretch of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlankKind {
+    /// The machine was off (the journal has the end of one boot and the start of the next).
+    Off,
+    Asleep,
+    /// It may well have been running, but nothing was recording.
+    Unmeasured,
+}
+
+/// A stretch of time without frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blank {
+    pub t0: f64,
+    pub t1: f64,
+    pub kind: BlankKind,
+    /// Before the first frame on record: `t0` is only where the window begins.
+    pub open: bool,
+}
+
+impl Blank {
+    /// What to say about it, for the top line and the job lanes.
+    pub fn words(&self, host: &str) -> String {
+        match self.kind {
+            BlankKind::Off => format!("{host} was off"),
+            BlankKind::Asleep => format!("{host} was asleep"),
+            BlankKind::Unmeasured => "nothing was measured".into(),
+        }
+    }
+
+    /// The same for an empty list: a heading and a sentence under it.
+    #[allow(dead_code)] // for the process list, which another part owns
+    pub fn explain(&self) -> (&'static str, String) {
+        let day = |t: f64| format!("{}, {}", format::day_date(t), format::clock(t, format::ClockFmt::Hm));
+        if self.open {
+            return ("Nothing was measured", format!("The record begins {}.", day(self.t1)));
+        }
+        let hm = |t: f64| format::clock(t, format::ClockFmt::Hm);
+        let (from, to) = if self.t1 - self.t0 < DAY { (hm(self.t0), hm(self.t1)) } else { (day(self.t0), day(self.t1)) };
+        let title = match self.kind {
+            BlankKind::Off => "It was off",
+            BlankKind::Asleep => "It was asleep",
+            BlankKind::Unmeasured => return ("Nothing was measured", format!("Nothing was recording from {from} to {to}.")),
+        };
+        (title, format!("Nothing was measured from {from} to {to}."))
+    }
+}
+
+/// Hold the last value over up to `max` empty buckets between two known ones.
+pub fn bridge(v: &mut [f32], max: usize) {
+    let mut last: Option<usize> = None;
+    for i in 0..v.len() {
+        if !v[i].is_finite() {
+            continue;
+        }
+        if let Some(l) = last
+            && i - l > 1
+            && i - l - 1 <= max
+        {
+            let held = v[l];
+            v[l + 1..i].fill(held);
+        }
+        last = Some(i);
+    }
+}
+
+/// One event per beginning: a job is written again as it goes on, the latest end counts.
+pub fn merge_events(events: Vec<Event>) -> Vec<Event> {
+    let mut at: HashMap<(i64, String), usize> = HashMap::new();
+    let mut out: Vec<Event> = Vec::with_capacity(events.len());
+    for e in events {
+        match at.entry(((e.t * 100.0).round() as i64, e.text.clone())) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let was = &mut out[*o.get()];
+                was.end = match (was.end, e.end) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(out.len());
+                out.push(e);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    out
+}
+
+/// When an event is too old to keep: a long job counts from its end.
+pub fn event_t(e: &Event) -> f64 {
+    e.end.unwrap_or(e.t).max(e.t)
+}
+
+const PLAYERS: [&str; 7] = ["mpv", "vlc", "ffplay", "mplayer", "celluloid", "totem", "haruna"];
+
+/// `/nix/store/…/.thunderbird-wrapped_` → `thunderbird`.
+fn program(word: &str) -> &str {
+    let base = word.trim_end_matches('/').rsplit('/').next().unwrap_or(word);
+    let bare = base.trim_end_matches('_');
+    match bare.strip_prefix('.').and_then(|b| b.strip_suffix("-wrapped")) {
+        Some(b) if !b.is_empty() => b,
+        _ => base,
+    }
+}
+
+/// The short name of a job from its command line: the program and what it was told to do
+/// (`cargo test`, `nixos-rebuild switch`); a player goes by the file it plays. The second value
+/// is true for a player.
+pub fn job_name(cmd: &str) -> (String, bool) {
+    let mut words: Vec<&str> = cmd.split_whitespace().filter(|w| *w != "…").collect();
+    // what only starts something else
+    while words.len() > 1 {
+        let skip = match program(words[0]) {
+            "sudo" | "doas" | "nohup" | "nice" | "ionice" | "time" | "setsid" | "env" | "exec" => 1,
+            "timeout" => 2,
+            _ => break,
+        };
+        let left = words.iter().skip(skip).position(|w| !w.starts_with('-') && !w.contains('=')).map(|i| i + skip);
+        match left {
+            Some(i) => drop(words.drain(..i)),
+            None => break,
+        }
+    }
+    let Some(first) = words.first() else { return (String::new(), false) };
+    let name = program(first);
+    let args = &words[1..];
+    if PLAYERS.contains(&name) {
+        let file = args.iter().skip_while(|w| w.starts_with('-')).copied().collect::<Vec<_>>().join(" ");
+        let file = file.rsplit('/').next().unwrap_or("").trim();
+        return if file.is_empty() { (name.to_string(), false) } else { (file.to_string(), true) };
+    }
+    let told = args.first().filter(|w| !w.starts_with('-')).map(|w| program(w));
+    let told = told.filter(|w| w.len() <= 24 && w.chars().next().is_some_and(char::is_alphabetic));
+    match told {
+        // a shell script goes by its own name
+        Some(w) if ["sh", "bash", "zsh", "fish", "dash"].contains(&name) => (w.to_string(), false),
+        Some(w) => (format!("{name} {w}"), false),
+        None => (name.to_string(), false),
+    }
+}
+
+/// What an event is called in the lanes; the texts of older stores included.
+pub fn event_words(e: &Event) -> String {
+    match e.kind {
+        EventKind::Run => job_name(&e.text).0,
+        EventKind::Warn if e.text.contains("memory") => "memory was short".into(),
+        EventKind::Err if e.text.starts_with("OOM killer") => {
+            let who = e.text.strip_prefix("OOM killer: ").map(|s| s.split(" (pid").next().unwrap_or(s)).unwrap_or("a process");
+            format!("the kernel stopped {who}")
+        }
+        _ => e.text.replace(" · ", ", "),
+    }
+}
 
 /// One process in one history frame. Quantised to keep deltas small and frames compact.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +238,9 @@ impl PEnt {
         }
     }
 }
+
+/// The text of the event a suspend leaves.
+pub const ASLEEP: &str = "asleep";
 
 /// Who a key is.
 #[derive(Clone, Debug)]
@@ -366,8 +533,11 @@ impl Acc {
             self.n[i] += 1;
         }
     }
-    fn done(self) -> Vec<f32> {
-        self.sum.iter().zip(&self.n).map(|(s, n)| if *n > 0 { s / *n as f32 } else { f32::NAN }).collect()
+    /// The averages; holes too short to be one ([`HOLE`]) hold the value before them.
+    fn done(self, step: f64) -> Vec<f32> {
+        let mut v: Vec<f32> = self.sum.iter().zip(&self.n).map(|(s, n)| if *n > 0 { s / *n as f32 } else { f32::NAN }).collect();
+        bridge(&mut v, (HOLE / step) as usize);
+        v
     }
 }
 
@@ -378,6 +548,8 @@ pub struct History {
     pub coarse: ProcTier,
     pub metas: HashMap<Key, ProcMeta>,
     pub events: VecDeque<Event>,
+    /// Stretches the machine was off, oldest first.
+    off: Vec<(f64, f64)>,
     /// Kept contiguous (see [`History::power`]).
     power_fine: VecDeque<PowerFrame>,
     power: VecDeque<PowerFrame>,
@@ -404,6 +576,7 @@ impl History {
             coarse: ProcTier::new(COARSE_STEP, DAY),
             metas: HashMap::new(),
             events: VecDeque::new(),
+            off: Vec::new(),
             power_fine: VecDeque::new(),
             power: VecDeque::new(),
             version: 0,
@@ -424,9 +597,8 @@ impl History {
         let mut old: VecDeque<SysFrame> = sys10.into_iter().filter(|f| f.t < newest).collect();
         old.extend(self.sys.drain(..));
         self.sys = old;
-        let mut ev = events;
-        ev.retain(|e| e.t >= now - WEEK);
-        ev.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut ev = merge_events(events);
+        ev.retain(|e| event_t(e) >= now - WEEK);
         self.events = ev.into();
         self.version += 1;
     }
@@ -496,6 +668,23 @@ impl History {
         self.version += 1;
     }
 
+    /// The same event as one already here gives it its new end; any other is added.
+    pub fn put_event(&mut self, e: Event) {
+        match self.events.iter_mut().rev().find(|x| x.t == e.t && x.kind == e.kind && x.text == e.text) {
+            Some(x) => {
+                x.end = e.end;
+                self.version += 1;
+            }
+            None => self.push_event(e),
+        }
+    }
+
+    pub fn set_off(&mut self, mut off: Vec<(f64, f64)>) {
+        off.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.off = off;
+        self.version += 1;
+    }
+
     /// Record processes in a tier and refresh their metas.
     pub fn push_procs(&mut self, coarse: bool, t: f64, rows: &[ProcRow]) {
         let ents: Vec<PEnt> = rows.iter().filter(|r| r.kind != Kind::Thread).map(PEnt::from_row).collect();
@@ -547,8 +736,8 @@ impl History {
         while self.rollup.front().is_some_and(|f| f.t < now - WEEK) {
             self.rollup.pop_front();
         }
-        while self.events.front().is_some_and(|e| e.t < now - WEEK) {
-            self.events.pop_front();
+        if self.events.front().is_some_and(|e| e.t < now - WEEK) {
+            self.events.retain(|e| event_t(e) >= now - WEEK);
         }
         let mut trimmed = false;
         while self.power_fine.front().is_some_and(|f| f.t < now - FINE_SPAN) {
@@ -622,7 +811,8 @@ impl History {
     pub fn rows_at(&self, t: f64) -> Option<(f64, Vec<ProcRow>)> {
         let tier = self.tier_for(t);
         let (at, state) = tier.state_at(t)?;
-        if (at - t).abs() > tier.step * 3.0 && t < at {
+        // too far back, or in a hole: the list before it is not the list then
+        if at - t > tier.step * 3.0 || t - at > HOLE {
             return None;
         }
         let mut rows: Vec<ProcRow> = state.values().filter_map(|e| self.metas.get(&e.key).map(|m| m.row(e))).collect();
@@ -670,12 +860,12 @@ impl History {
         let start = self.sys.partition_point(|f| f.t <= t0);
         self.sys.range(start..).for_each(&mut visit);
         SysSeries {
-            cpu: cpu.done(),
-            mem: mem.done(),
-            gpu: gpu.done(),
-            disk: disk.done(),
-            cores: cores.into_iter().map(Acc::done).collect(),
-            net: net.into_iter().map(|(k, d, u)| (k, d.done(), u.done())).collect(),
+            cpu: cpu.done(w.step),
+            mem: mem.done(w.step),
+            gpu: gpu.done(w.step),
+            disk: disk.done(w.step),
+            cores: cores.into_iter().map(|c| c.done(w.step)).collect(),
+            net: net.into_iter().map(|(k, d, u)| (k, d.done(w.step), u.done(w.step))).collect(),
         }
     }
 
@@ -695,21 +885,68 @@ impl History {
                 }
             }
         });
-        acc.into_iter().map(|(k, [c, m, d, g])| (k, ProcSeries { cpu: c.done(), mem: m.done(), disk: d.done(), gpu: g.done() })).collect()
+        acc.into_iter().map(|(k, [c, m, d, g])| (k, ProcSeries { cpu: c.done(w.step), mem: m.done(w.step), disk: d.done(w.step), gpu: g.done(w.step) })).collect()
     }
 
+    /// The events with any part inside the window.
     pub fn events_in(&self, w: &Window) -> Vec<Event> {
-        self.events.iter().filter(|e| e.t > w.start() && e.t <= w.end + 1.0).cloned().collect()
+        self.events.iter().filter(|e| event_t(e) > w.start() && e.t <= w.end + 1.0).cloned().collect()
     }
 
-    /// Oldest moment anything is known about.
-    pub fn oldest(&self) -> Option<f64> {
-        let a = self.rollup.front().map(|f| f.t);
-        let b = self.sys.front().map(|f| f.t);
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    /// The stretches of the window (up to `now`) without frames, and why, oldest first.
+    pub fn blanks(&self, w: &Window, now: f64) -> Vec<Blank> {
+        let (start, stop) = (w.start(), w.end.min(now));
+        // what the frames cover: a rollup its five minutes, a frame its moment
+        let front = self.sys.front().map(|f| f.t).unwrap_or(f64::INFINITY);
+        let r0 = self.rollup.partition_point(|f| f.t <= start).saturating_sub(1);
+        let s0 = self.sys.partition_point(|f| f.t <= start).saturating_sub(1);
+        let covered = (self.rollup.range(r0..).filter(|f| f.t < front).map(|f| (f.t, (f.t + ROLLUP_STEP).min(front))))
+            .chain(self.sys.range(s0..).map(|f| (f.t, f.t)))
+            .take_while(|c| c.0 <= stop)
+            .chain([(stop, stop)]);
+        let mut holes: Vec<(f64, f64, bool)> = Vec::new();
+        let mut last: Option<f64> = None;
+        for (a, b) in covered {
+            let from = last.unwrap_or(start);
+            // frames that left the day but do not fill their five minutes yet are in neither tier
+            let least = if a == front && last.is_some() { HOLE + ROLLUP_STEP } else { HOLE };
+            if a - from > least && a > start {
+                holes.push((from.max(start), a, last.is_none()));
+            }
+            last = Some(last.map_or(b, |l| l.max(b)));
         }
+
+        // off and asleep, as far as they fill a hole
+        let mut known: Vec<(f64, f64, BlankKind)> = self.off.iter().map(|o| (o.0, o.1, BlankKind::Off)).collect();
+        known.extend(self.events.iter().filter(|e| e.kind == EventKind::Info && e.text == ASLEEP).map(|e| (e.t, event_t(e), BlankKind::Asleep)));
+        known.extend(crate::power::sleeps(self.power(), start, f64::INFINITY).iter().map(|s| (s.t0, s.t1, BlankKind::Asleep)));
+        known.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<Blank> = Vec::new();
+        for (h0, h1, open) in holes {
+            let first = out.len();
+            let mut at = h0;
+            for &(k0, k1, kind) in &known {
+                let (a, b) = (k0.max(at), k1.min(h1));
+                if b - a <= 0.0 {
+                    continue;
+                }
+                if a - at > REST {
+                    out.push(Blank { t0: at, t1: a, kind: BlankKind::Unmeasured, open: open && at == h0 });
+                    out.push(Blank { t0: a, t1: b, kind, open: false });
+                } else if out.len() > first && out[out.len() - 1].kind == kind {
+                    out.last_mut().expect("just checked").t1 = b;
+                } else {
+                    out.push(Blank { t0: at, t1: b, kind, open: false });
+                }
+                at = b;
+            }
+            if out.len() > first && h1 - at <= REST {
+                out.last_mut().expect("just checked").t1 = h1;
+            } else {
+                out.push(Blank { t0: at, t1: h1, kind: BlankKind::Unmeasured, open: open && at == h0 });
+            }
+        }
+        out
     }
 }
 
@@ -872,6 +1109,8 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].cpu, 12.5);
         assert_eq!(&*rows[0].cmd, "/bin/p100 --x");
+        assert!(h.rows_at(1058.0 + HOLE).is_some());
+        assert!(h.rows_at(1060.0 + HOLE).is_none(), "the frames end long before");
         let (_, rows) = h.rows_at(1050.0).unwrap();
         assert_eq!(rows.len(), 2);
         let w = Window { n: 6, step: 10.0, end: 1060.0 };
@@ -900,14 +1139,13 @@ mod tests {
         h.push_sys(frame(1002.0, 3.0));
         assert_eq!(h.sys_at(1001.9).unwrap().cpu, 3.0);
         assert_eq!(h.sys_at(10.0).unwrap().cpu, 1.0);
-        assert_eq!(h.oldest(), Some(0.0));
     }
 
     #[test]
     fn events_sorted_and_windowed() {
         let mut h = History::new();
-        h.push_event(Event { t: 50.0, kind: crate::model::EventKind::Run, text: "b".into() });
-        h.push_event(Event { t: 10.0, kind: crate::model::EventKind::Info, text: "a".into() });
+        h.push_event(Event { t: 50.0, kind: crate::model::EventKind::Run, text: "b".into(), end: None });
+        h.push_event(Event { t: 10.0, kind: crate::model::EventKind::Info, text: "a".into(), end: None });
         assert_eq!(h.events[0].text, "a");
         let w = Window { n: 4, step: 10.0, end: 60.0 };
         assert_eq!(h.events_in(&w).len(), 1);
@@ -937,5 +1175,114 @@ mod tests {
         assert_eq!(h.power_for(&w5).len(), h.power_fine().len());
         let w24 = Window::ending(end, 144, 600.0);
         assert_eq!(h.power_for(&w24).len(), h.power().len());
+    }
+
+    fn ev(t: f64, text: &str, end: Option<f64>) -> Event {
+        Event { t, kind: EventKind::Run, text: text.into(), end }
+    }
+
+    #[test]
+    fn a_job_keeps_its_latest_end() {
+        let v = merge_events(vec![ev(5.0, "cargo test", Some(5.0)), ev(1.0, "nix build", None), ev(5.0, "cargo test", Some(90.0)), ev(5.0, "cargo test", Some(60.0))]);
+        assert_eq!(v, vec![ev(1.0, "nix build", None), ev(5.0, "cargo test", Some(90.0))]);
+        let mut h = History::new();
+        h.put_event(ev(10.0, "cargo build", Some(10.0)));
+        h.put_event(ev(10.0, "cargo build", Some(44.0)));
+        assert_eq!(h.events.len(), 1);
+        // began before the window, still inside it
+        let w = Window { n: 4, step: 5.0, end: 60.0 };
+        assert_eq!(h.events_in(&w).len(), 1);
+        // kept for a week after its end, not after its start
+        h.age_out(WEEK + 40.0);
+        assert_eq!(h.events.len(), 1);
+        h.age_out(WEEK + 45.0);
+        assert!(h.events.is_empty());
+    }
+
+    #[test]
+    fn job_names() {
+        let n = |s: &str| job_name(s).0;
+        assert_eq!(n("cargo build --release --locked -p …"), "cargo build");
+        assert_eq!(n("sudo nixos-rebuild switch --flake …"), "nixos-rebuild switch");
+        assert_eq!(n("timeout 900 relax test ashd-svc-polkit"), "relax test");
+        assert_eq!(n("env A=1 nix copy .#ashd"), "nix copy");
+        assert_eq!(n(".thunderbird-wrapped_ --name thunderbird"), "thunderbird");
+        assert_eq!(n("nix-daemon 81318"), "nix-daemon");
+        assert_eq!(n("bash /home/u/bin/backup.sh all"), "backup.sh");
+        assert_eq!(n("sh -c while :; do :; done"), "sh");
+        assert_eq!(n("timeout"), "timeout");
+        assert_eq!(n(""), "");
+        assert_eq!(job_name("mpv --fs /media/The long way down.mkv"), ("The long way down.mkv".into(), true));
+        assert_eq!(job_name("mpv harbour-walk.mkv"), ("harbour-walk.mkv".into(), true));
+        assert_eq!(job_name("mpv --idle"), ("mpv".into(), false));
+    }
+
+    #[test]
+    fn events_of_older_stores_read_well() {
+        let w = |kind, text: &str| event_words(&Event { t: 0.0, kind, text: text.into(), end: None });
+        assert_eq!(w(EventKind::Warn, "memory pressure · 14% stalled"), "memory was short");
+        assert_eq!(w(EventKind::Warn, "kswapd0 · memory pressure"), "memory was short");
+        assert_eq!(w(EventKind::Err, "OOM killer: cc1plus (pid 77)"), "the kernel stopped cc1plus");
+        assert_eq!(w(EventKind::Err, "OOM killer"), "the kernel stopped a process");
+        assert_eq!(w(EventKind::Info, "unplugged · 47%"), "unplugged, 47%");
+    }
+
+    #[test]
+    fn short_holes_hold_long_ones_break() {
+        let nan = f32::NAN;
+        let mut v = vec![nan, 1.0, nan, 2.0, nan, nan, nan, 3.0, nan];
+        bridge(&mut v, 2);
+        assert_eq!((v[2], v[7]), (1.0, 3.0));
+        assert!(v[0].is_nan() && v[4].is_nan() && v[5].is_nan() && v[8].is_nan());
+        // 10 s frames from the disk in the 5 s buckets of the shortest range
+        let mut h = History::new();
+        for i in 0..20 {
+            h.push_sys(frame(1000.0 + i as f64 * 10.0, 5.0));
+        }
+        let s = h.sys_series(&Window { n: 30, step: 5.0, end: 1190.0 });
+        assert!(s.cpu[1..].iter().all(|v| *v == 5.0));
+    }
+
+    #[test]
+    fn blanks_know_why() {
+        use BlankKind::*;
+        let mut h = History::new();
+        for (from, to) in [(0, 1000), (5000, 6000), (20_000, 21_000)] {
+            (from..=to).step_by(10).for_each(|t| h.push_sys(frame(t as f64, 5.0)));
+        }
+        let w = Window { n: 100, step: 220.0, end: 21_000.0 };
+        let kinds = |h: &History, w: &Window| h.blanks(w, 21_000.0).iter().map(|b| (b.t0, b.t1, b.kind, b.open)).collect::<Vec<_>>();
+        // nothing known about the holes; before the first frame there never was a record
+        assert_eq!(kinds(&h, &w), vec![(-1000.0, 0.0, Unmeasured, true), (1000.0, 5000.0, Unmeasured, false), (6000.0, 20_000.0, Unmeasured, false)]);
+        // a suspend, and two boots with an app that was closed for a while before the second
+        h.put_event(Event { t: 1005.0, kind: EventKind::Info, text: ASLEEP.into(), end: Some(4990.0) });
+        h.set_off(vec![(10_000.0, 12_000.0), (12_100.0, 19_900.0), (300.0, 310.0)]);
+        assert_eq!(
+            kinds(&h, &w)[1..],
+            [(1000.0, 5000.0, Asleep, false), (6000.0, 10_000.0, Unmeasured, false), (10_000.0, 20_000.0, Off, false)]
+        );
+        // a window that begins inside a hole
+        assert_eq!(kinds(&h, &Window { n: 10, step: 1000.0, end: 21_000.0 }), vec![(11_000.0, 20_000.0, Off, false)]);
+        // the frames stop before now
+        assert_eq!(h.blanks(&Window { n: 10, step: 100.0, end: 21_500.0 }, 21_450.0), vec![Blank { t0: 21_000.0, t1: 21_450.0, kind: Unmeasured, open: false }]);
+        assert_eq!(h.blanks(&w, 21_000.0)[1].words("forge"), "forge was asleep");
+    }
+
+    #[test]
+    fn blanks_between_rollups() {
+        let mut h = History::new();
+        for i in 0..10 {
+            h.rollup.push_back(frame(i as f64 * ROLLUP_STEP, 1.0));
+        }
+        for i in 20..30 {
+            h.rollup.push_back(frame(i as f64 * ROLLUP_STEP, 1.0));
+        }
+        // the rest of the five minutes that are being rolled up is in neither tier
+        for i in 0..60 {
+            h.push_sys(frame(30.0 * ROLLUP_STEP + 200.0 + i as f64 * 10.0, 1.0));
+        }
+        let end = 30.0 * ROLLUP_STEP + 790.0;
+        let b = h.blanks(&Window { n: 30, step: end / 30.0, end }, end);
+        assert_eq!(b, vec![Blank { t0: 3000.0, t1: 6000.0, kind: BlankKind::Unmeasured, open: false }]);
     }
 }
