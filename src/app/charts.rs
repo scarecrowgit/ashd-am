@@ -75,7 +75,7 @@ impl AmApp {
             let host = m.snap.as_ref().map(|s| s.machine.host.as_str()).unwrap_or("it");
             return shorter(&ago, None, &[b.words(host)]);
         }
-        let events = self.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
+        let events = self.events_in(&m.win);
         let (job, said) = went_on(&events, m.t - m.win.step, m.t, m.win.span());
         shorter(&ago, job, &said)
     }
@@ -611,12 +611,12 @@ pub fn render(app: &mut AmApp, m: &Moment, window: &mut Window, cx: &mut Context
     let width = app.chart_w.get().max(100.0);
 
     // ── jobs ──
-    let mut events = app.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
+    let mut events = app.events_in(&m.win);
     // a suspend is a stretch without data, not a job
     events.retain(|e| !(e.kind == EventKind::Info && (e.text == crate::history::ASLEEP || e.text == "resume from suspend")));
     if battery && let Ok(h) = app.hist.read() {
         // plug / unplug and 20 % / 10 %; the suspends among them are stretches too
-        events.extend(power::events(h.power(), m.win.start(), m.win.end + 1.0).into_iter().filter(|e| !e.text.starts_with("slept")));
+        events.extend(power::events(h.power(), m.win.start(), m.now).into_iter().filter(|e| !e.text.starts_with("slept")));
         events.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     let host = m.snap.as_ref().map(|s| s.machine.host.clone()).unwrap_or_default();

@@ -543,6 +543,11 @@ impl Acc {
     }
 }
 
+/// The events that touch a window.
+pub fn within<'a>(events: impl IntoIterator<Item = &'a Event>, w: &Window) -> Vec<Event> {
+    events.into_iter().filter(|e| event_t(e) > w.start() && e.t <= w.end + 1.0).cloned().collect()
+}
+
 pub struct History {
     pub sys: VecDeque<SysFrame>,
     pub rollup: VecDeque<SysFrame>,
@@ -916,7 +921,7 @@ impl History {
 
     /// The events with any part inside the window.
     pub fn events_in(&self, w: &Window) -> Vec<Event> {
-        self.events.iter().filter(|e| event_t(e) > w.start() && e.t <= w.end + 1.0).cloned().collect()
+        within(&self.events, w)
     }
 
     /// The stretches of the window (up to `now`) without frames, and why, oldest first.

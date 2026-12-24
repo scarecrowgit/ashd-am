@@ -55,7 +55,7 @@ pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
     }
     let Some(pid) = m.alive_row().map(ProcRow::owner_pid) else { return };
     // the kernel moves a new process into its unit a moment after the start: look again
-    if app.panel.facts_at.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(5)) {
+    if app.panel.facts_at.is_some_and(|(p, at)| p == pid && (app.paused || at.elapsed() < Duration::from_secs(5))) {
         return;
     }
     app.panel.facts_at = Some((pid, Instant::now()));
@@ -211,10 +211,10 @@ fn name_of(app: &AmApp, m: &Moment, pid: u32) -> String {
 fn ended(app: &AmApp, m: &Moment, r: &ProcRow) -> Option<f64> {
     let key = if r.kind == Kind::Thread { m.rows.iter().find(|x| x.pid == r.ppid)?.key } else { r.key };
     let h = app.hist.read().ok()?;
-    match h.metas.get(&key) {
-        Some(x) if !x.alive => Some(x.last_t),
+    match app.ended_at(&h, key) {
+        Some(t) => Some(t),
         // too short for the history, or it does not know yet
-        _ => (r.state == 'X').then(|| app.chosen.as_ref().and_then(|c| c.ended).unwrap_or(m.now)),
+        None => (r.state == 'X').then(|| app.chosen.as_ref().and_then(|c| c.ended).unwrap_or(m.now)),
     }
 }
 

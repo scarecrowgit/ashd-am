@@ -26,7 +26,7 @@ use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div
 use crate::columns::{self, ColId, ORDERS};
 use crate::history::{Blank, History, ProcSeries, SysSeries, Window as TimeWindow};
 use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode};
-use crate::model::{Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
+use crate::model::{Event, Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
 use crate::power::{self, PowerSeries};
 use crate::sampler::{self, Cmd};
 use crate::settings::{LAYOUTS, RangeKind, Settings};
@@ -81,6 +81,23 @@ impl Moment {
     }
     pub fn frac(&self) -> f32 {
         if self.win.n > 1 { self.idx as f32 / (self.win.n - 1) as f32 } else { 1.0 }
+    }
+}
+
+/// What the view was paused on. The history goes on meanwhile: a job may be found only later
+/// that had begun before, and a process may end.
+struct Frozen {
+    snap: Arc<Snapshot>,
+    events: Vec<Event>,
+}
+
+impl Frozen {
+    fn at(snap: &Arc<Snapshot>, hist: &History) -> Frozen {
+        Frozen { snap: snap.clone(), events: hist.events.iter().cloned().collect() }
+    }
+
+    fn runs(&self, key: Key) -> bool {
+        self.snap.procs.iter().any(|r| r.key == key)
     }
 }
 
@@ -158,7 +175,7 @@ pub struct AmApp {
     pub hist: Arc<RwLock<History>>,
     cmd: mpsc::Sender<Cmd>,
     pub snap: Option<Arc<Snapshot>>,
-    frozen: Option<Arc<Snapshot>>,
+    frozen: Option<Frozen>,
     pub s: Settings,
     pub cursor: Option<f64>,
     pub hover: Option<f64>,
@@ -361,6 +378,7 @@ impl AmApp {
             }
         }
         if let Some(f) = self.follow
+            && !self.paused
             && !snap.procs.iter().any(|r| r.pid == f)
         {
             self.follow = None;
@@ -368,6 +386,7 @@ impl AmApp {
         }
         self.snap = Some(snap);
         if let Some((pid, at)) = self.inspect_at
+            && !self.paused
             && at.elapsed() > Duration::from_secs(2)
             && self.dtab != DetailTab::Info
         {
@@ -437,7 +456,21 @@ impl AmApp {
     }
 
     fn shown_snap(&self) -> Option<Arc<Snapshot>> {
-        if self.paused { self.frozen.clone().or_else(|| self.snap.clone()) } else { self.snap.clone() }
+        self.frozen.as_ref().map(|f| f.snap.clone()).or_else(|| self.snap.clone())
+    }
+
+    /// The events that touch a window: while paused, those known then.
+    fn events_in(&self, w: &TimeWindow) -> Vec<Event> {
+        match &self.frozen {
+            Some(f) => crate::history::within(&f.events, w),
+            None => self.hist.read().map(|h| h.events_in(w)).unwrap_or_default(),
+        }
+    }
+
+    /// When a process ended, as far as the view knows: one that ended after the pause runs.
+    fn ended_at(&self, h: &History, key: Key) -> Option<f64> {
+        let m = h.metas.get(&key).filter(|m| !m.alive)?;
+        self.frozen.as_ref().is_none_or(|f| !f.runs(key)).then_some(m.last_t)
     }
 
     pub fn window_now(&self) -> TimeWindow {
@@ -485,7 +518,7 @@ impl AmApp {
             let h = self.hist.read();
             let frame = h.as_ref().ok().and_then(|h| h.sys_over(&win, idx).or_else(|| h.sys_at(t).cloned())).unwrap_or_default();
             let rows = match &self.hist_rows {
-                Some((qt, v, r)) if *qt == t && *v == version => r.clone(),
+                Some((qt, v, r)) if *qt == t && (*v == version || self.paused) => r.clone(),
                 _ => {
                     let r = h.as_ref().ok().and_then(|h| h.rows_at(t)).map(|(_, r)| r);
                     have_rows = r.is_some();
@@ -514,11 +547,7 @@ impl AmApp {
             }
             if !live && let Ok(h) = self.hist.read() {
                 for r in rows.iter() {
-                    if let Some(m) = h.metas.get(&r.key)
-                        && !m.alive
-                        && m.last_t >= t
-                        && m.last_t - t <= hl
-                    {
+                    if self.ended_at(&h, r.key).is_some_and(|end| end >= t && end - t <= hl) {
                         old_keys.insert(r.key);
                     }
                 }
@@ -727,7 +756,10 @@ impl AmApp {
                 self.paused = !self.paused;
                 self.cursor = None;
                 self.hover = None;
-                self.frozen = if self.paused { self.snap.clone() } else { None };
+                self.frozen = match (&self.snap, self.hist.read()) {
+                    (Some(snap), Ok(h)) if self.paused => Some(Frozen::at(snap, &h)),
+                    _ => None,
+                };
             }
             Action::Help => self.open_modal(Modal::Help),
             Action::Setup => self.open_modal(Modal::Setup),
@@ -1292,6 +1324,21 @@ mod tests {
         let thread = ProcRow { key: 0, pid: 27, ppid: 26, kind: Kind::Thread, ..sleep.clone() };
         assert_eq!(find_chosen(&both, &list(&both, ""), true, Some(27), Some(&thread)), Found::Process(26));
         assert_eq!(find_chosen(&left, &list(&left, ""), true, Some(27), Some(&thread)), Found::Ended);
+    }
+
+    #[test]
+    fn a_paused_view_learns_nothing_new() {
+        let w = TimeWindow { n: 10, step: 10.0, end: 100.0 };
+        let job = |t, text: &str| Event { t, kind: crate::model::EventKind::Run, text: text.into(), end: Some(95.0) };
+        let mut h = History::new();
+        h.put_event(job(20.0, "cargo build"));
+        let snap = Arc::new(Snapshot { procs: Arc::new(vec![row(2, 26, "sleep")]), ..Default::default() });
+        let f = Frozen::at(&snap, &h);
+        // found after the pause, though it began before
+        h.put_event(job(60.0, "nix copy"));
+        assert_eq!(crate::history::within(&f.events, &w).len(), 1);
+        assert_eq!(h.events_in(&w).len(), 2);
+        assert!(f.runs(2) && !f.runs(3));
     }
 
     #[test]

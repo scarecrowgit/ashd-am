@@ -160,6 +160,9 @@ row is marked, the panel says so, and it is there again when the cursor moves on
 in the live view stays chosen too (`Chosen`, `find_chosen`): the panel keeps its last row and says
 when it ended, until the user moves.
 
+While the view is paused nothing on screen changes by itself: it shows the snapshot and the
+events of that moment (`Frozen`), though the history goes on. Only a trace the user started runs on.
+
 ## The panel of one process
 
 `app/detail.rs`; what it keeps between frames is `AmApp::panel` (`detail::Panel`), and

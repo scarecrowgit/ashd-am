@@ -19,7 +19,9 @@ use crate::theme::{Theme, theme};
 /// The report, recomputed when new samples arrive (at most every 10 s of them).
 fn report(app: &mut AmApp, now: f64) -> Arc<Report> {
     let Ok(h) = app.hist.read() else { return Arc::default() };
+    // a paused view ends at its moment
     let frames = h.power();
+    let frames = &frames[..frames.partition_point(|f| f.t <= now)];
     let key = (frames.len(), frames.last().map(|f| f.t).unwrap_or(0.0));
     if let Some((k, r)) = &app.battery_report
         && *k == key
@@ -540,7 +542,7 @@ pub fn view(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement 
     let draw = draw.map(f64::from);
 
     // the last sample on record can be older than the plug
-    let changed = r.plug_changed.filter(|_| app.hist.read().is_ok_and(|h| h.power().last().is_some_and(|f| f.plugged() == p.plugged())));
+    let changed = r.plug_changed.filter(|_| app.hist.read().is_ok_and(|h| h.power().iter().rev().find(|f| f.t <= m.now).is_some_and(|f| f.plugged() == p.plugged())));
     let (title, sentence) = headline(&p, steady, changed, m.now);
 
     let (mid, narrow) = (app.widths.mid, app.widths.narrow);
