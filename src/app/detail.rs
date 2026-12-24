@@ -2,6 +2,8 @@
 //! open files, environment, system calls, file locks, cores, disk class) and what can be done
 //! to it.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -33,6 +35,8 @@ pub struct Panel {
     facts_task: Option<Task<()>>,
     /// The list of calls; it stays at its end unless someone scrolled up.
     calls: UniformListScrollHandle,
+    /// The room for it, measured while painting.
+    calls_h: Rc<Cell<f32>>,
 }
 
 /// The process whose trace is in sight: nothing stays traced behind another tab or process.
@@ -94,6 +98,11 @@ fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
 }
 
 // ── small pieces ──────────────────────────────────────────────────────────
+
+/// As many whole lines as `h` px hold: a list at its end cuts no line at its top.
+fn whole_lines(h: f32) -> f32 {
+    ((h + 0.5) / LINE).floor() * LINE
+}
 
 /// Side padding of the panel.
 fn pad(app: &AmApp) -> f32 {
@@ -848,8 +857,21 @@ fn trace(app: &mut AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> A
         }),
     )
     .track_scroll(app.panel.calls.clone())
-    .h(px(n as f32 * LINE))
-    .min_h_0();
+    .h(px(whole_lines(app.panel.calls_h.get())));
+    let room = app.panel.calls_h.clone();
+    let list = div().h(px(n as f32 * LINE)).min_h_0().relative().overflow_hidden().child(list).child(
+        canvas(
+            move |b, window, _| {
+                let h = f32::from(b.size.height);
+                if (room.replace(h) - h).abs() > 0.5 {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    );
     let act = if running { "Stop tracing" } else { "Start again" };
     let top = div().flex().flex_none().items_center().gap(px(12.)).mb(px(10.)).child(kit::clipped(text, t.subtle).flex_1().text_size(px(13.)).line_height(px(18.85))).child(
         kit::link("trace-act", act, cx).on_click(cx.listener(move |app, _, _, cx| {
@@ -1100,6 +1122,11 @@ mod tests {
         assert_eq!(trace_in_sight(DetailTab::Info, true, Some(7)), None, "another tab");
         assert_eq!(trace_in_sight(DetailTab::Trace, false, Some(7)), None, "the panel is closed");
         assert_eq!(trace_in_sight(DetailTab::Trace, true, None), None, "nobody is chosen");
+    }
+
+    #[test]
+    fn lists_of_whole_lines() {
+        assert_eq!((whole_lines(0.), whole_lines(65.9), whole_lines(66.), whole_lines(87.)), (0., 66., 66., 66.));
     }
 
     #[test]
