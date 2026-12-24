@@ -127,15 +127,22 @@ impl Stop {
         }
     }
 
-    /// Something is left that would take a signal.
+    /// How many of the targets are left that would take a signal.
+    fn left(&self, snap: Option<&Snapshot>) -> usize {
+        self.targets.iter().filter(|t| !t.kernel && t.alive(snap)).count()
+    }
+
+    /// Something is left to stop: the button works, and so does Enter. What the target had
+    /// started does not count, it is only signalled along with it.
     fn any(&self, snap: Option<&Snapshot>) -> bool {
-        self.targets.iter().any(|t| !t.kernel && t.alive(snap))
+        self.left(snap) > 0
     }
 
     fn text(&self, snap: Option<&Snapshot>) -> String {
         if let [one] = &self.targets[..] {
             return if !one.alive(snap) {
-                format!("Process {} has already ended, there is nothing to stop.", one.pid)
+                let on = if self.kids.iter().any(|k| k.alive(snap)) { " What it started goes on." } else { "" };
+                format!("Process {} has already ended, there is nothing to stop.{on}", one.pid)
             } else if one.kernel {
                 format!("Process {} belongs to the kernel and takes no signals.", one.pid)
             } else {
@@ -152,15 +159,25 @@ impl Stop {
             s += &format!(" and {} more", names.len() - 5);
         }
         let ended: Vec<String> = self.targets.iter().filter(|t| !t.alive(snap)).map(Target::label).collect();
-        match ended.len() {
-            0 => s,
-            n if n == names.len() => format!("{s}. They have all already ended."),
-            1 => format!("{s}. {} has already ended.", ended[0]),
-            n => format!("{s}. {n} of them have already ended."),
+        let ended = match ended.len() {
+            0 => return s,
+            n if n == names.len() => return format!("{s}. They have all already ended, there is nothing to stop."),
+            1 => format!("{} has already ended", ended[0]),
+            n => format!("{n} of them have already ended"),
+        };
+        match self.left(snap) {
+            0 => format!("{s}. {ended}, the others belong to the kernel: there is nothing to stop."),
+            1 => format!("{s}. {ended}, the signal goes to the one that is left."),
+            n => format!("{s}. {ended}, the signal goes to the {n} that are left."),
         }
     }
 
-    fn send(&self, sig: i32) -> Sent {
+    /// Enter and the button: nothing at all while the dialog says there is nothing to stop.
+    fn send(&self, sig: i32, snap: Option<&Snapshot>) -> Option<Sent> {
+        self.any(snap).then(|| self.send_now(sig))
+    }
+
+    fn send_now(&self, sig: i32) -> Sent {
         let mut r = Sent::default();
         for t in &self.targets {
             if t.kernel {
@@ -175,7 +192,8 @@ impl Stop {
             }
         }
         // one of these that ended meanwhile (often because its parent did) is no news
-        for t in self.kids.iter().filter(|_| self.deep) {
+        // (and with a target that ended since the last look they are left alone)
+        for t in self.kids.iter().filter(|_| self.deep && r.ended.is_empty()) {
             match t.send(sig) {
                 Outcome::Done => r.kids += 1,
                 Outcome::Gone => {}
@@ -230,7 +248,7 @@ impl AmApp {
 
     /// Send the chosen signal to the processes the dialog was opened for.
     pub(super) fn send_signal(&mut self, cx: &mut Context<Self>) {
-        let sent = self.stop.send(self.sig);
+        let Some(sent) = self.stop.send(self.sig, self.snap.as_deref()) else { return };
         self.modal = None;
         if sent.any() || !sent.denied.is_empty() {
             self.tags.clear();
@@ -321,7 +339,7 @@ pub fn view(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
         .child(caption)
         .child(div().flex().flex_wrap().gap(px(4.)).children((1..=SIGNALS.len() as i32).map(|sig| numbered(sig, app.sig == sig, cx))));
 
-    let deep = stop.has_kids().then(|| {
+    let deep = (ready && stop.has_kids()).then(|| {
         div()
             .id("deep")
             .flex()
@@ -442,7 +460,9 @@ mod tests {
         let after = snapshot(vec![row(1, first.id(), 0, "first")]);
         assert!(!stop.any(Some(&after)));
         assert!(stop.text(Some(&after)).contains("has already ended"), "{}", stop.text(Some(&after)));
-        let sent = stop.send(15);
+        assert!(stop.send(15, Some(&after)).is_none());
+        // it ended after the last look
+        let sent = stop.send_now(15);
         assert!(!sent.any());
         assert_eq!(sent.words(15), format!("chosen {} has already ended, nothing was sent", chosen.id()));
         assert!(running(&mut first), "the first row got the signal");
@@ -450,16 +470,16 @@ mod tests {
         // the same pid in other hands: a different start time, or a different key
         let mut reused = Stop::open(&[first.id()], &after.procs, Some(&after));
         reused.targets[0].start = reused.targets[0].start.map(|s| s - 1);
-        assert!(!reused.send(15).any());
+        assert!(!reused.send_now(15).any());
         let seen_long_ago = [row(7, first.id(), 0, "gone")];
-        assert!(!Stop::open(&[first.id()], &seen_long_ago, Some(&after)).send(15).any());
+        assert!(!Stop::open(&[first.id()], &seen_long_ago, Some(&after)).send_now(15).any());
         // one that started after the snapshot is not the one in it
         let old = Snapshot { uptime: 1.0, ..after.clone() };
-        assert!(!Stop::open(&[first.id()], &old.procs, Some(&old)).send(15).any());
+        assert!(!Stop::open(&[first.id()], &old.procs, Some(&old)).send_now(15).any());
         assert!(running(&mut first));
 
         // and the right one does get it
-        let sent = Stop::open(&[first.id()], &after.procs, Some(&after)).send(15);
+        let sent = Stop::open(&[first.id()], &after.procs, Some(&after)).send_now(15);
         assert_eq!(sent.words(15), "Sent TERM to first");
         assert!(!running(&mut first));
     }
@@ -471,10 +491,54 @@ mod tests {
         let mut stop = Stop::open(&[parent.id()], &snap.procs, Some(&snap));
         assert_eq!(stop.text(Some(&snap)), format!("Process {} started one other.", parent.id()));
         assert!(stop.has_kids());
-        assert!(stop.send(18).words(18) == "Sent CONT to sh" && running(&mut kid));
+        assert!(stop.send_now(18).words(18) == "Sent CONT to sh" && running(&mut kid));
         stop.deep = true;
-        assert_eq!(stop.send(9).words(9), "Sent KILL to 2 processes");
+        assert_eq!(stop.send_now(9).words(9), "Sent KILL to 2 processes");
         assert!(!running(&mut parent) && !running(&mut kid));
+    }
+
+    /// The bug: the dialog said there was nothing to stop, Enter stopped the children.
+    #[test]
+    fn children_of_a_parent_that_ended_are_left_alone() {
+        let (mut parent, mut kid) = (sleeper(), sleeper());
+        let kid_row = row(2, kid.id(), parent.id(), "job");
+        let snap = snapshot(vec![row(1, parent.id(), 0, "sh"), kid_row.clone()]);
+        let mut stop = Stop::open(&[parent.id()], &snap.procs, Some(&snap));
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let after = snapshot(vec![ProcRow { ppid: 1, ..kid_row }]);
+        for deep in [false, true] {
+            stop.deep = deep;
+            assert_eq!(stop.text(Some(&after)), format!("Process {} has already ended, there is nothing to stop. What it started goes on.", parent.id()));
+            assert!(stop.send(9, Some(&after)).is_none());
+            // the snapshot is older than the end of the parent
+            let sent = stop.send(9, Some(&snap)).unwrap();
+            assert!(!sent.any() && sent.denied.is_empty());
+            assert!(running(&mut kid), "deep: {deep}");
+        }
+        kid.kill().unwrap();
+        kid.wait().unwrap();
+    }
+
+    #[test]
+    fn those_that_are_left_get_the_signal() {
+        let mut all = [sleeper(), sleeper(), sleeper()];
+        let pids = [0, 1, 2].map(|i: usize| all[i].id());
+        let rows: Vec<ProcRow> = pids.iter().enumerate().map(|(i, p)| row(i as Key + 1, *p, 0, ["a", "b", "c"][i])).collect();
+        let snap = snapshot(rows.clone());
+        let stop = Stop::open(&pids, &rows, Some(&snap));
+        all[1].kill().unwrap();
+        all[1].wait().unwrap();
+        let after = snapshot(vec![rows[0].clone(), rows[2].clone()]);
+        let text = stop.text(Some(&after));
+        assert!(text.ends_with(&format!(". b {} has already ended, the signal goes to the 2 that are left.", pids[1])), "{text}");
+        let sent = stop.send(15, Some(&after)).unwrap();
+        assert_eq!(sent.words(15), format!("Sent TERM to 2 processes, b {} had already ended", pids[1]));
+        assert!(!running(&mut all[0]) && !running(&mut all[2]));
+        // and when all of them are gone, nobody does
+        let none = snapshot(Vec::new());
+        assert!(stop.text(Some(&none)).ends_with("They have all already ended, there is nothing to stop."));
+        assert!(stop.send(15, Some(&none)).is_none());
     }
 
     #[test]
@@ -485,9 +549,9 @@ mod tests {
         let snap = snapshot(vec![row(1, a.id(), 0, "a"), k]);
         let stop = Stop::open(&[1, a.id(), 0x7fff_fff0], &snap.procs, Some(&snap));
         assert_eq!(stop.title(), "Stop 3 processes?");
-        assert!(stop.text(Some(&snap)).ends_with("process 2147483632 has already ended."), "{}", stop.text(Some(&snap)));
+        assert!(stop.text(Some(&snap)).ends_with("process 2147483632 has already ended, the signal goes to the one that is left."), "{}", stop.text(Some(&snap)));
         assert!(!stop.has_kids());
-        assert_eq!(stop.send(9).words(9), "Sent KILL to a, process 2147483632 had already ended, Kernel threads take no signals");
+        assert_eq!(stop.send_now(9).words(9), "Sent KILL to a, process 2147483632 had already ended, Kernel threads take no signals");
         a.wait().unwrap();
     }
 
