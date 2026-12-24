@@ -50,7 +50,7 @@ fn title(app: &AmApp, m: &Moment) -> String {
 /// The sentence after the heading, and shorter ones for when it does not fit.
 fn sentence(app: &AmApp, m: &Moment) -> Vec<gpui::SharedString> {
     if !m.live {
-        return vec![app.past_sentence(m).into(), format!("{} ago", format::span((m.now - m.t).max(0.0))).into()];
+        return app.past_sentence(m).into_iter().map(Into::into).collect();
     }
     if app.paused {
         return vec!["Paused, the numbers stand still".into(), "Paused".into()];

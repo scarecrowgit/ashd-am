@@ -67,20 +67,45 @@ impl AmApp {
     }
 
     /// The sentence of the top line about a past moment: "35 min ago, cargo test was running,
-    /// memory was short"; "4 d 21 h ago, forge was off".
-    pub fn past_sentence(&self, m: &Moment) -> String {
+    /// memory was short"; "4 d 21 h ago, forge was off". The longest first, then what still
+    /// says the most in less room; the last one may be cut.
+    pub fn past_sentence(&self, m: &Moment) -> Vec<String> {
         let ago = format!("{} ago", format::span((m.now - m.t).max(0.0)));
         if let Some(b) = m.gone {
             let host = m.snap.as_ref().map(|s| s.machine.host.as_str()).unwrap_or("it");
-            return format!("{ago}, {}", b.words(host));
+            return shorter(&ago, None, &[b.words(host)]);
         }
         let events = self.hist.read().map(|h| h.events_in(&m.win)).unwrap_or_default();
-        format!("{ago}{}", went_on(&events, m.t - m.win.step, m.t, m.win.span()))
+        let (job, said) = went_on(&events, m.t - m.win.step, m.t, m.win.span());
+        shorter(&ago, job, &said)
     }
 }
 
-/// What went on between `from` and `to`, to follow "35 min ago".
-fn went_on(events: &[Event], from: f64, to: f64, span: f64) -> String {
+/// The sentence about a past moment in fewer and fewer words. `job` is its name and what it
+/// did, `said` the warnings: they say more than the job, and the job more than how long ago it
+/// was (the clock is in the heading).
+fn shorter(ago: &str, job: Option<(String, &str)>, said: &[String]) -> Vec<String> {
+    let with = |first: Option<String>| first.into_iter().chain(said.iter().cloned()).collect::<Vec<_>>().join(", ");
+    let full = with(job.as_ref().map(|(name, did)| format!("{name} {did}")));
+    let brief = if said.is_empty() { full.clone() } else { with(job.map(|(name, _)| name)) };
+    // the last warning is the worst: the kernel had to stop something
+    let most = said.last().unwrap_or(&full).clone();
+    let mut out: Vec<String> = Vec::new();
+    for (first, rest) in [(true, &full), (true, &brief), (false, &brief), (true, &most), (false, &most)] {
+        let s = match (first, rest.is_empty()) {
+            (_, true) => ago.to_string(),
+            (true, _) => format!("{ago}, {rest}"),
+            (false, _) => rest.clone(),
+        };
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// What went on between `from` and `to`: the job and what it did, and the warnings.
+fn went_on(events: &[Event], from: f64, to: f64, span: f64) -> (Option<(String, &'static str)>, Vec<String>) {
     let overlap = |e: &Event| event_t(e).min(to) - e.t.max(from);
     let then = || events.iter().filter(|e| overlap(e) >= 0.0);
     // what ran most of the time; something open all day says less than a short job
@@ -88,19 +113,19 @@ fn went_on(events: &[Event], from: f64, to: f64, span: f64) -> String {
         let long = |e: &Event| event_t(e) - e.t > span * 0.5;
         long(a).cmp(&long(b)).then(overlap(b).total_cmp(&overlap(a))).then((event_t(a) - a.t).total_cmp(&(event_t(b) - b.t)))
     });
-    let mut out = String::new();
-    if let Some(e) = job {
+    let job = job.map(|e| {
         let (name, film) = job_name(&e.text);
-        out += &format!(", {name} {}", if film { "was on" } else { "was running" });
-    }
+        (name, if film { "was on" } else { "was running" })
+    });
     let mut said: Vec<String> = Vec::new();
-    for w in then().filter(|e| matches!(e.kind, EventKind::Warn | EventKind::Err)).map(event_words) {
-        if !said.contains(&w) {
-            out += &format!(", {w}");
-            said.push(w);
+    for kind in [EventKind::Warn, EventKind::Err] {
+        for w in then().filter(|e| e.kind == kind).map(event_words) {
+            if !said.contains(&w) {
+                said.push(w);
+            }
         }
     }
-    out
+    (job, said)
 }
 
 // ── rows ──────────────────────────────────────────────────────────────────
@@ -774,13 +799,25 @@ mod tests {
             ev(Run, 5000.0, Some(6000.0), "mpv /films/Low tide.mkv"),
             ev(Info, 1500.0, None, "unplugged · 40%"),
         ];
-        let at = |t: f64| went_on(&v, t - 30.0, t, 3600.0);
-        assert_eq!(at(1200.0), ", cargo test was running");
-        assert_eq!(at(1540.0), ", cargo test was running, memory was short");
-        assert_eq!(at(1600.0), ", cargo test was running, memory was short, the kernel stopped cc1plus");
-        assert_eq!(at(3000.0), ", zen was running");
-        assert_eq!(at(5500.0), ", Low tide.mkv was on");
-        assert_eq!(at(9500.0), "");
+        let all = |t: f64| {
+            let (job, said) = went_on(&v, t - 30.0, t, 3600.0);
+            shorter("5 min ago", job, &said)
+        };
+        let at = |t: f64| all(t)[0].clone();
+        assert_eq!(at(1200.0), "5 min ago, cargo test was running");
+        assert_eq!(at(1540.0), "5 min ago, cargo test was running, memory was short");
+        assert_eq!(at(1600.0), "5 min ago, cargo test was running, memory was short, the kernel stopped cc1plus");
+        assert_eq!(at(3000.0), "5 min ago, zen was running");
+        assert_eq!(at(5500.0), "5 min ago, Low tide.mkv was on");
+        assert_eq!(all(9500.0), ["5 min ago"]);
+        // step by step in less room, the warning goes last
+        assert_eq!(
+            all(1540.0)[1..],
+            ["5 min ago, cargo test, memory was short", "cargo test, memory was short", "5 min ago, memory was short", "memory was short"]
+        );
+        assert_eq!(all(1600.0).last().unwrap(), "the kernel stopped cc1plus");
+        assert_eq!(all(1200.0), ["5 min ago, cargo test was running", "cargo test was running"]);
+        assert_eq!(shorter("2 h ago", None, &["forge was off".into()]), ["2 h ago, forge was off", "forge was off"]);
     }
 
     #[test]
