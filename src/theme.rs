@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb};
+use gpui::{App, Global, Hsla, SharedString, rgb};
 use serde_json::Value;
 
 const TOKENS: &str = include_str!("../assets/tokens.json");
@@ -12,21 +12,15 @@ const TOKENS: &str = include_str!("../assets/tokens.json");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeName {
     Ash,
-    Ink,
-    Midnight,
-    Moss,
     Lumen,
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 5] = [Self::Ash, Self::Ink, Self::Midnight, Self::Moss, Self::Lumen];
+    pub const ALL: [ThemeName; 2] = [Self::Lumen, Self::Ash];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ash => "ash",
-            Self::Ink => "ink",
-            Self::Midnight => "midnight",
-            Self::Moss => "moss",
             Self::Lumen => "lumen",
         }
     }
@@ -34,9 +28,6 @@ impl ThemeName {
     pub fn title(self) -> &'static str {
         match self {
             Self::Ash => "Ash",
-            Self::Ink => "Ink",
-            Self::Midnight => "Midnight",
-            Self::Moss => "Moss",
             Self::Lumen => "Lumen",
         }
     }
@@ -63,17 +54,16 @@ pub struct Palette {
     pub warn: u32,
     pub err: u32,
     pub info: u32,
+    /// Secondary text (the tokens' comment grey).
+    pub subtle: u32,
+    /// The five load colours; a theme without a `prism` uses its accent and status colours.
+    pub prism: [u32; 5],
     pub sans: String,
     pub mono: String,
-    pub radius: [f32; 3],
 }
 
 fn hex(v: &Value) -> Option<u32> {
     u32::from_str_radix(v.as_str()?.trim_start_matches('#'), 16).ok()
-}
-
-fn pxv(v: &Value) -> f32 {
-    v.as_str().and_then(|s| s.trim_end_matches("px").parse().ok()).unwrap_or(0.0)
 }
 
 pub fn palette(name: ThemeName) -> Palette {
@@ -81,6 +71,10 @@ pub fn palette(name: ThemeName) -> Palette {
     let t = &all["themes"][name.label()];
     let c = &t["color"];
     let g = |k: &str| hex(&c[k]).unwrap_or(0xff00ff);
+    let mut prism = [g("accent"), g("info"), g("ok"), g("warn"), g("err")];
+    for (slot, v) in prism.iter_mut().zip(t["prism"].as_array().into_iter().flatten()) {
+        *slot = hex(v).unwrap_or(*slot);
+    }
     Palette {
         bg: g("bg"),
         surface: g("surface"),
@@ -95,9 +89,10 @@ pub fn palette(name: ThemeName) -> Palette {
         warn: g("warn"),
         err: g("err"),
         info: g("info"),
+        subtle: g("syn-comment"),
+        prism,
         sans: t["font"]["sans"].as_str().unwrap_or("Inter").to_string(),
         mono: t["font"]["mono"].as_str().unwrap_or("JetBrains Mono").to_string(),
-        radius: [pxv(&t["radius"]["panel"]), pxv(&t["radius"]["window"]), pxv(&t["radius"]["control"])],
     }
 }
 
@@ -108,6 +103,15 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     m(16) | m(8) | m(0)
 }
 
+fn line_3(line_2: u32, subtle: u32) -> u32 {
+    mix(line_2, subtle, 0.5366)
+}
+
+/// The roles the views use, each list from the strongest to the quietest.
+/// Text: `strong` (headings, the chosen thing), `fg`, `fg_muted`, `subtle`.
+/// Surfaces: `surface_2` (a tagged row), `surface` (cards, menus, a hovered row), `bg` (the page).
+/// Lines: `line_3` (tree rails, job lines), `line_2` (borders of controls, empty meters),
+/// `line` (hairlines, and the background of what is pressed or selected).
 #[derive(Clone)]
 pub struct Theme {
     pub name: ThemeName,
@@ -115,8 +119,14 @@ pub struct Theme {
     pub surface: Hsla,
     pub surface_2: Hsla,
     pub line: Hsla,
+    pub line_2: Hsla,
+    pub line_3: Hsla,
+    pub strong: Hsla,
     pub fg: Hsla,
     pub fg_muted: Hsla,
+    pub subtle: Hsla,
+    /// Processor, memory, network, graphics, disks. Colour is always a load, never a state.
+    pub prism: [Hsla; 5],
     /// The mock's #7A776F: tree lines, total lines on the charts, "nice".
     pub ctx: Hsla,
     /// The mock's #4A4842: "irq"/"cache" segments.
@@ -131,7 +141,6 @@ pub struct Theme {
     pub info: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
-    pub radius: Pixels,
 }
 
 impl Global for Theme {}
@@ -147,14 +156,21 @@ fn c(hex: u32) -> Hsla {
 impl Theme {
     pub fn get(name: ThemeName) -> Theme {
         let p = palette(name);
+        // Ash's frame is its hairline: its control borders need a step of their own
+        let line_2 = if p.frame == p.line { mix(p.line, p.fg_muted, 0.14) } else { p.frame };
         Theme {
             name,
             bg: c(p.bg),
             surface: c(p.surface),
             surface_2: c(p.surface_2),
             line: c(p.line),
+            line_2: c(line_2),
+            line_3: c(line_3(line_2, p.subtle)),
+            strong: c(if name == ThemeName::Lumen { p.accent } else { p.fg }),
             fg: c(p.fg),
             fg_muted: c(p.fg_muted),
+            subtle: c(p.subtle),
+            prism: p.prism.map(c),
             ctx: c(mix(p.fg_muted, p.bg, 0.2)),
             dim: c(mix(p.line, p.fg_muted, 0.3)),
             area: c(mix(p.surface, p.line, 0.6)),
@@ -166,7 +182,6 @@ impl Theme {
             info: c(p.info),
             font_sans: p.sans.into(),
             font_mono: p.mono.into(),
-            radius: px(p.radius[2]),
         }
     }
 
@@ -234,9 +249,15 @@ mod tests {
             assert_ne!(p.accent, 0xff00ff, "{t:?}");
         }
         let lumen = palette(ThemeName::Lumen);
-        assert_eq!((lumen.radius, lumen.accent, lumen.bg), ([0.0, 0.0, 0.0], 0xFFFFFF, 0x0A0A0A));
+        assert_eq!((lumen.accent, lumen.bg, lumen.frame, lumen.subtle), (0xFFFFFF, 0x0A0A0A, 0x2E2E2E, 0x808080));
+        assert_eq!(lumen.prism, [0x9B87F5, 0x5B9DFF, 0x4FD1B5, 0xF2C14E, 0xFF6B5B]);
+        assert_eq!(line_3(lumen.frame, lumen.subtle), 0x5A5A5A);
+        let ash = palette(ThemeName::Ash);
+        assert_eq!(ash.prism, [ash.accent, ash.info, ash.ok, ash.warn, ash.err]);
         assert_eq!(ThemeName::from_label("lumen"), Some(ThemeName::Lumen));
         assert_eq!(ThemeName::from_label("dusk"), None);
-        assert_eq!(ThemeName::from_label(" Moss\n"), Some(ThemeName::Moss));
+        assert_eq!(ThemeName::from_label(" Ash\n"), Some(ThemeName::Ash));
+        // themes that are gone: the shell's file may still name one
+        assert_eq!(ThemeName::from_label("moss"), None);
     }
 }

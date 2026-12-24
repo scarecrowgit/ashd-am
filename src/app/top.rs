@@ -1,229 +1,154 @@
-//! Title line and the time toolbar (range, step, clock, live/history, pause, interval,
-//! box toggles, preset, setup, help).
+//! The top line: the moment on screen as a heading and a sentence, then range, time steps,
+//! interval, parts, layout, setup and keys. It drops controls as the window narrows.
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, svg};
+use gpui::{AnyElement, Context, FontWeight, Hsla, div, prelude::*, px};
 
-use super::kit::{self, mono};
+use super::kit;
 use super::{AmApp, Moment};
-use crate::format;
-use crate::settings::{PRESETS, RangeKind};
-use crate::theme::theme;
+use crate::format::{self, ClockFmt};
+use crate::keymap::{Action, Box_, Modal};
+use crate::settings::{LAYOUTS, RangeKind};
+use crate::theme::{Theme, theme};
 
-pub fn title_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
-    let t = theme(cx).clone();
-    let (who, right) = match &m.snap {
-        Some(s) => {
-            let mc = &s.machine;
-            (
-                format!("{}@{}", mc.me, mc.host),
-                format!(" · {} threads · {} · up {}", mc.ncpu, format::gib(m.frame.mtot.max(s.frame.mtot) as f64), format::uptime(s.uptime)),
-            )
-        }
-        None => ("…".into(), String::new()),
-    };
-    let _ = app;
-    div()
-        .h(px(28.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px(px(12.))
-        .border_b_1()
-        .border_color(t.line)
-        .font_family(t.font_mono.clone())
-        .text_size(px(11.))
-        .child(div().flex().child("tasks").child(div().text_color(t.fg_muted).child(" · htop / btop keys")))
-        .child(div().text_color(t.fg_muted).child(format!("{who}{right}")))
-        .into_any_element()
+pub const HEIGHT: f32 = 56.;
+
+/// One part of the window: its key, name, colour, whether it is shown.
+struct Part {
+    key: &'static str,
+    name: &'static str,
+    color: Hsla,
+    on: bool,
+    part: Box_,
 }
 
-fn icon_button(id: &'static str, path: &'static str, cx: &Context<AmApp>) -> gpui::Stateful<gpui::Div> {
-    let t = theme(cx);
-    let s2 = t.surface_2;
-    div()
-        .id(id)
-        .size(px(30.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(t.line)
-        .rounded(t.radius)
-        .cursor_pointer()
-        .hover(move |s| s.bg(s2))
-        .child(svg().path(path).size(px(14.)).text_color(t.fg))
+fn parts(app: &AmApp, t: &Theme) -> Vec<Part> {
+    let b = app.s.boxes;
+    let p = |key, name, color, on, part| Part { key, name, color, on, part };
+    let mut v = vec![
+        p("1", "Processor", t.prism[0], b.cpu, Box_::Cpu),
+        p("2", "Memory", t.prism[1], b.mem, Box_::Mem),
+        p("3", "Network", t.prism[2], b.net, Box_::Net),
+        p("4", "Graphics", t.prism[3], b.gpu, Box_::Gpu),
+        p("5", "History", t.fg, b.hist, Box_::Hist),
+    ];
+    if app.has_battery() {
+        v.push(p("6", "Battery", t.fg, b.bat, Box_::Bat));
+    }
+    v
 }
 
-pub fn toolbar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
+/// "Now", or the moment under the cursor.
+fn title(app: &AmApp, m: &Moment) -> String {
+    match (m.live, app.paused) {
+        (true, false) => "Now".into(),
+        (true, true) => format::clock(m.t, ClockFmt::Hms),
+        _ => format::clock(m.t, app.s.range.clock()),
+    }
+}
+
+/// The sentence after the heading.
+fn sentence(app: &AmApp, m: &Moment) -> String {
+    if !m.live {
+        return format!("{} ago", format::span((m.now - m.t).max(0.0)));
+    }
+    if app.paused {
+        return "Paused, the numbers stand still".into();
+    }
+    match &m.snap {
+        Some(s) => format!("{}, {}, {} up {}", format::day_date(m.t), format::clock(m.t, ClockFmt::Hm), s.machine.host, format::span(s.uptime)),
+        None => String::new(),
+    }
+}
+
+pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
-    let range = app.s.range;
-    let ranges = div().flex().gap(px(2.)).p(px(2.)).border_1().border_color(t.line).rounded(t.radius).children(RangeKind::ALL.iter().map(|r| {
-        let on = *r == range;
-        let r = *r;
-        div()
-            .id(("range", r.index()))
-            .h(px(26.))
-            .px(px(11.))
-            .flex()
-            .items_center()
-            .rounded(t.radius)
-            .font_family(t.font_sans.clone())
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(12.))
-            .cursor_pointer()
-            .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
-            .when(!on, |d| d.text_color(t.fg_muted))
-            .child(r.label())
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.s.range = r;
-                app.cursor = None;
-                app.hover = None;
-                cx.notify();
-            }))
+    let w = app.widths;
+    let act = |a: Action| cx.listener(move |app: &mut AmApp, _: &gpui::ClickEvent, window, cx| app.apply(a.clone(), window, cx));
+
+    let ranges = kit::seg(cx).children(RangeKind::ALL.map(|r| {
+        kit::seg_button(("range", r.index()), r.label(), r == app.s.range, cx).on_click(cx.listener(move |app, _, _, cx| app.set_range(r, cx)))
+    }));
+    let time = kit::seg(cx)
+        .child(kit::seg_icon("prev", "icons/chevron_left.svg", false, cx).on_click(act(Action::Cursor(-1))))
+        .child(kit::seg_icon("next", "icons/chevron_right.svg", false, cx).on_click(act(Action::Cursor(1))))
+        .child(kit::seg_icon("pause", "icons/pause.svg", app.paused, cx).on_click(act(Action::Pause)));
+    let every = kit::seg(cx)
+        .child(kit::seg_icon("faster", "icons/minus.svg", false, cx).on_click(cx.listener(|app, _, _, cx| app.set_interval(-1, cx))))
+        .child(kit::mono(format::interval(app.s.interval_ms), 12., cx).min_w(px(46.)).flex().justify_center().text_color(t.fg))
+        .child(kit::seg_icon("slower", "icons/plus.svg", false, cx).on_click(cx.listener(|app, _, _, cx| app.set_interval(1, cx))));
+    let parts = kit::seg(cx).children(parts(app, &t).into_iter().enumerate().map(|(i, p)| {
+        let name = p.name;
+        kit::part_button(("part", i), p.key, p.color, p.on, cx)
+            .tooltip(move |_, cx| kit::tooltip(name, cx))
+            .on_click(act(Action::ToggleBox(p.part)))
     }));
 
-    let clock_fmt = range.clock();
-    let cur_time = if clock_fmt == format::ClockFmt::DayHm {
-        format::clock(m.t, clock_fmt)
-    } else {
-        format!("{} · {}", format::clock(m.t, clock_fmt), format::day_date(m.t))
-    };
-    let cur_ago = if m.live && !app.paused { format!("now · every {} ms", app.s.interval_ms) } else { format::ago(m.now - m.t) };
-    let (mode_c, mode_b) = match m.mode {
-        "live" => (t.accent, t.accent),
-        "paused" => (t.warn, t.line),
-        _ => (t.fg, t.line),
-    };
-    let s2 = t.surface_2;
-
-    let boxes = app.s.boxes;
-    let mut box_list = vec![("cpu", "1", boxes.cpu), ("mem", "2", boxes.mem), ("net", "3", boxes.net), ("gpu", "4", boxes.gpu), ("history", "5", boxes.hist)];
-    if app.has_battery() {
-        box_list.push(("battery", "6", boxes.bat));
-    }
+    let open = app.modal == Some(Modal::Layout);
+    let shown = app.s.layout().map(|i| LAYOUTS[i].0).unwrap_or("My own");
+    let layout = div()
+        .relative()
+        .flex_none()
+        .child(
+            kit::text_button("layout", open, true, cx)
+                .child(shown)
+                .child(kit::icon("icons/chevron_down.svg", 14., if open { t.strong } else { t.fg }))
+                .on_click(act(Action::LayoutMenu)),
+        )
+        .when(open, |d| {
+            let items = LAYOUTS
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| app.menu_item(("lay", i), i, *name, "", app.s.layout() == Some(i), cx).into_any_element())
+                .collect();
+            d.child(kit::menu(268., |c| c.right_0().top(px(34.)), items, cx))
+        });
 
     div()
-        .h(px(48.))
+        .h(px(HEIGHT))
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .px(px(14.))
-        .border_b_1()
-        .border_color(t.line)
+        .gap(px(12.))
+        .pl(px(20.))
+        .pr(px(16.))
+        .child(
+            div().flex_none().whitespace_nowrap().text_size(px(26.)).line_height(px(32.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(title(app, m)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pt(px(6.))
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(t.subtle)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(sentence(app, m)),
+        )
+        .when(app.cursor.is_some(), |d| {
+            d.child(kit::link("back-to-now", "Back to now", cx).on_click(cx.listener(|app, _, _, cx| {
+                app.go_live();
+                cx.notify();
+            })))
+        })
         .child(ranges)
-        .child(
-            icon_button("prev", "icons/chevron_left.svg", cx)
-                .on_click(cx.listener(|app, _, window, cx| app.apply(crate::keymap::Action::Cursor(-1), window, cx))),
-        )
-        .child(
-            icon_button("next", "icons/chevron_right.svg", cx)
-                .on_click(cx.listener(|app, _, window, cx| app.apply(crate::keymap::Action::Cursor(1), window, cx))),
-        )
+        .when(!w.tiny, |d| d.child(time))
+        .when(!w.mid, |d| d.child(every))
+        .when(!w.narrow, |d| d.child(parts))
+        .when(!w.mid, |d| d.child(layout))
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(1.))
-                .min_w(px(186.))
-                .child(mono(cur_time, 14., cx).font_weight(FontWeight::MEDIUM))
-                .child(mono(cur_ago, 10., cx).text_color(t.fg_muted)),
-        )
-        .child(
-            div()
-                .id("mode")
-                .h(px(30.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .border_1()
-                .border_color(mode_b)
-                .rounded(t.radius)
-                .text_color(mode_c)
-                .font_family(t.font_sans.clone())
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(12.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(s2))
-                .child(div().size(px(6.)).rounded(px(3.)).bg(mode_c))
-                .child(m.mode)
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.go_live();
-                    cx.notify();
-                })),
-        )
-        .child(
-            kit::tool_button("pause", Some("Z"), if app.paused { "resume" } else { "pause" }, t.line, t.fg, cx)
-                .px(px(9.))
-                .on_click(cx.listener(|app, _, window, cx| app.apply(crate::keymap::Action::Pause, window, cx))),
-        )
-        .child(
-            div()
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(t.line)
-                .rounded(t.radius)
-                .child(
-                    div()
-                        .id("faster")
-                        .w(px(26.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(t.fg_muted)
-                        .cursor_pointer()
-                        .child("−")
-                        .on_click(cx.listener(|app, _, _, cx| app.set_interval(-1, cx))),
-                )
-                .child(mono(format!("{} ms", app.s.interval_ms), 11.5, cx).min_w(px(62.)).flex().justify_center())
-                .child(
-                    div()
-                        .id("slower")
-                        .w(px(26.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(t.fg_muted)
-                        .cursor_pointer()
-                        .child("+")
-                        .on_click(cx.listener(|app, _, _, cx| app.set_interval(1, cx))),
-                ),
-        )
-        .child(kit::spacer())
-        .child(div().flex().gap(px(4.)).children(box_list.into_iter().enumerate().map(|(i, (name, key, on))| {
-            kit::tool_button(("box", i), Some(key), name, if on { t.accent } else { t.line }, if on { t.fg } else { t.fg_muted }, cx).on_click(cx.listener(
-                move |app, _, window, cx| {
-                    let b = [
-                        crate::keymap::Box_::Cpu,
-                        crate::keymap::Box_::Mem,
-                        crate::keymap::Box_::Net,
-                        crate::keymap::Box_::Gpu,
-                        crate::keymap::Box_::Hist,
-                        crate::keymap::Box_::Bat,
-                    ][i];
-                    app.apply(crate::keymap::Action::ToggleBox(b), window, cx)
-                },
-            ))
-        })))
-        .child(
-            kit::tool_button("preset", None, format!("preset {} · {}", app.s.preset + 1, PRESETS[app.s.preset].0), t.line, t.fg_muted, cx)
-                .px(px(9.))
-                .on_click(cx.listener(|app, _, _, cx| app.next_preset(cx))),
-        )
-        .child(
-            kit::tool_button("setup", Some("F2"), "setup", t.line, t.fg, cx)
-                .on_click(cx.listener(|app, _, window, cx| app.apply(crate::keymap::Action::Setup, window, cx))),
-        )
-        .child(
-            kit::tool_button("help", Some("F1"), "help", t.line, t.fg, cx)
-                .on_click(cx.listener(|app, _, window, cx| app.apply(crate::keymap::Action::Help, window, cx))),
+                .flex_none()
+                .gap(px(2.))
+                .ml(px(-4.))
+                .mr(px(-6.))
+                .child(kit::icon_button("setup", "icons/sliders.svg", 18., app.modal == Some(Modal::Setup), cx).on_click(act(Action::Setup)))
+                .when(!w.narrow, |d| {
+                    d.child(kit::icon_button("help", "icons/keyboard.svg", 18., app.modal == Some(Modal::Help), cx).on_click(act(Action::Help)))
+                }),
         )
         .into_any_element()
 }

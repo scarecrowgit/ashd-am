@@ -36,13 +36,11 @@ pub fn users() -> HashMap<u32, String> {
 pub fn machine() -> Machine {
     // SAFETY: getuid has no preconditions.
     let me_uid = unsafe { libc::getuid() };
-    let me = users().get(&me_uid).cloned().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| me_uid.to_string());
     let (model, phys) = read("/proc/cpuinfo").map(|s| procfs::parse_cpuinfo(&s)).unwrap_or_default();
     let ncpu = read("/proc/stat").map(|s| procfs::parse_proc_stat(&s).1.len()).unwrap_or(1).max(1);
     let ccd0 = read("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list").map(|s| format::parse_cpu_list(&s)).unwrap_or_default();
     Machine {
         host: hostname(),
-        me,
         me_uid,
         cpu_model: format::short_cpu_model(&model),
         phys_cores: if phys == 0 { ncpu } else { phys },

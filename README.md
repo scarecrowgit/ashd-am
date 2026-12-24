@@ -2,7 +2,7 @@
 
 An activity monitor for Wayland, written in Rust with [GPUI](https://gpui.rs): everything
 htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its theme
-(Ash, Ink, Midnight, Moss, Lumen).
+(Lumen, Ash).
 
 - meters: cpu per core (bar / text / graph, usr·sys·nice·irq split, frequency, Tctl, load,
   uptime, tasks), memory (used / shared / buffers / cache / available, swap, filesystems with
@@ -50,7 +50,7 @@ It wakes once per 30 s (aligned to the clock), reads a dozen sysfs files and not
 NixOS / Nix: everything goes through `shell.nix`.
 
 ```sh
-nix-shell --run 'cargo run -- [--theme ash|ink|midnight|moss|lumen]'
+nix-shell --run 'cargo run -- [--theme lumen|ash]'
 nix-shell --run 'cargo test'
 ```
 

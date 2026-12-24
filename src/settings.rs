@@ -200,12 +200,12 @@ impl Default for Boxes {
     }
 }
 
-/// Layout presets (the toolbar's "preset N").
-pub const PRESETS: [(&str, Boxes); 4] = [
-    ("all", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }),
-    ("cpu+mem", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false, bat: false }),
-    ("proc only", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false }),
-    ("history+proc", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true, bat: true }),
+/// The named layouts: which parts are on.
+pub const LAYOUTS: [(&str, Boxes); 4] = [
+    ("All", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }),
+    ("Processor and memory", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false, bat: false }),
+    ("History and processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true, bat: true }),
+    ("Only processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false }),
 ];
 
 pub const INTERVALS: [u64; 6] = [100, 250, 500, 1000, 2000, 5000];
@@ -217,7 +217,6 @@ pub struct Settings {
     pub range: RangeKind,
     pub display: Display,
     pub boxes: Boxes,
-    pub preset: usize,
     pub cpu_style: CpuStyle,
     pub screens: Vec<Screen>,
     pub screen: usize,
@@ -232,7 +231,6 @@ impl Default for Settings {
             range: RangeKind::H24,
             display: Display::default(),
             boxes: Boxes::default(),
-            preset: 0,
             cpu_style: CpuStyle::Bar,
             screens: default_screens(),
             screen: 0,
@@ -266,7 +264,12 @@ impl Settings {
         if !INTERVALS.contains(&self.interval_ms) {
             self.interval_ms = 1000;
         }
-        self.preset %= PRESETS.len();
+    }
+
+    /// The layout ([`LAYOUTS`]) these parts make, `None` for one of the user's own. The battery
+    /// does not count: most machines have none.
+    pub fn layout(&self) -> Option<usize> {
+        LAYOUTS.iter().position(|(_, b)| Boxes { bat: self.boxes.bat, ..*b } == self.boxes)
     }
 
     pub fn to_json(&self) -> String {
@@ -306,6 +309,18 @@ mod tests {
         // settings saved before the battery box existed: it is on
         let old: Settings = serde_json::from_str(r#"{"boxes": {"cpu": true, "mem": false, "net": true, "gpu": true, "hist": true}}"#).unwrap();
         assert!(old.boxes.bat && !old.boxes.mem);
+    }
+
+    #[test]
+    fn layouts_by_their_parts() {
+        let mut s = Settings::default();
+        assert_eq!(s.layout(), Some(0));
+        s.boxes.bat = false;
+        assert_eq!(s.layout(), Some(0), "the battery does not count");
+        s.boxes.net = false;
+        assert_eq!(s.layout(), None);
+        s.boxes = LAYOUTS[3].1;
+        assert_eq!(s.layout(), Some(3));
     }
 
     #[test]

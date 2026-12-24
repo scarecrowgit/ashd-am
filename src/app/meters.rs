@@ -12,6 +12,7 @@ use crate::theme::theme;
 
 pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let b = app.s.boxes;
+    let line = theme(cx).line;
     let bat = b.bat && m.pseries.is_some();
     // a laptop without an amdgpu: the battery takes the empty gpu box's place
     let no_gpu = m.snap.as_ref().is_some_and(|s| s.machine.gpu.is_none());
@@ -22,7 +23,11 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         .gap(px(8.))
         .pt(px(10.))
         .px(px(14.))
-        .h(px(172.))
+        .pb(px(10.))
+        .h(px(184.))
+        .border_t_1()
+        .border_b_1()
+        .border_color(line)
         .when(b.cpu, |d| d.child(kit::grow(cpu(app, m, cx), 2.6)))
         .when(b.mem, |d| d.child(kit::grow(mem(m, cx), 1.45)))
         .when(b.net, |d| d.child(kit::grow(net(app, m, cx), 1.05)))

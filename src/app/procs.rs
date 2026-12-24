@@ -31,7 +31,7 @@ fn chip(id: &'static str, key: &str, text: String, on: bool, cx: &Context<AmApp>
         .gap(px(6.))
         .border_1()
         .border_color(if on { t.accent } else { t.line })
-        .rounded(t.radius)
+        .rounded(kit::R_SM)
         .text_color(if on { t.fg } else { t.fg_muted })
         .font_family(t.font_sans.clone())
         .text_size(px(11.))

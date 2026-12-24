@@ -1,7 +1,6 @@
 # ashd-am — architecture
 
-Rust + GPUI 0.2.2 (crates.io). The design reference is the "Tasks — htop and btop, with
-history" board; its colours are the Ash theme.
+Rust + GPUI 0.2.2 (crates.io). The design reference is the Lumen "Monitor" board.
 
 ## Build
 
@@ -84,12 +83,22 @@ it is the **charge rate** into the battery and there is no measured total. RAPL'
 shown as a part of the draw on battery and alone on the charger. `psys` is read but never
 shown (on the Surface Laptop 4 it reads about half the battery's draw).
 
-## Theme
+## Look
 
+The design is Lumen; Ash has the same layout, sizes and type in its own colours.
 `--theme NAME` fixes the theme. Otherwise the app reads `$XDG_STATE_HOME/ashd/theme` (the
-shell's current theme) at start and polls its mtime once a second. Setup → Colors switches
-for the session. Views use `theme(cx)` fields; the mock's extra greys (#7A776F, #4A4842,
-#22221E) are derived (`ctx`, `dim`, `area`).
+shell's current theme) at start and polls its mtime once a second; a name it does not have
+leaves the current one. Views use the roles of `theme(cx)` (documented on `Theme`), never hex
+values. The five load colours are `prism`: colour is always a load, never a state.
+
+Everything drawn more than once is in `app/kit.rs`: corners (`R_*`), the window's width
+classes (`Widths`, `app.widths`), segmented controls, text / icon / bordered buttons, keycaps,
+the switch, tooltips, the light line, the lit edge of dialogs, and dropdowns. A dropdown is a
+`Modal` for which `is_menu()` holds: `keymap` moves and picks, `AmApp::menu_item` draws its
+lines, `kit::menu` places it under its button, a click anywhere else closes it.
+
+In a window up to 860 px the panel of the chosen process takes the list's place
+(`side_open`): a click on a row, Enter or a tab key opens it, Esc or its arrow closes it.
 
 ## Known gaps
 

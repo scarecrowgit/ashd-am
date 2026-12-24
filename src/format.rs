@@ -65,19 +65,24 @@ pub fn elapsed(sec: f64) -> String {
     }
 }
 
-/// "how long ago" under the clock in the toolbar.
-pub fn ago(sec: f64) -> String {
-    if sec < 1.0 {
-        "now".into()
-    } else if sec < 60.0 {
-        format!("{} s ago", sec.round() as i64)
-    } else if sec < 3600.0 {
-        format!("{} min ago", (sec / 60.0).round() as i64)
-    } else if sec < 86400.0 {
-        format!("{:.1} h ago", sec / 3600.0)
+/// A span in words: `40 s`, `35 min`, `5 h 39 min` (whole hours from ten on), `4 d 6 h`.
+pub fn span(sec: f64) -> String {
+    let s = sec.max(0.0).round() as u64;
+    let (d, h, m) = (s / 86400, (s % 86400) / 3600, (s % 3600) / 60);
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{m} min")
+    } else if d == 0 {
+        if h < 10 && m > 0 { format!("{h} h {m} min") } else { format!("{h} h") }
     } else {
-        format!("{:.1} d ago", sec / 86400.0)
+        format!("{d} d {h} h")
     }
+}
+
+/// How often it reads: `500 ms`, `1 s`.
+pub fn interval(ms: u64) -> String {
+    if ms < 1000 { format!("{ms} ms") } else { format!("{} s", ms / 1000) }
 }
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -304,12 +309,14 @@ mod tests {
     }
 
     #[test]
-    fn ago_units() {
-        assert_eq!(ago(0.2), "now");
-        assert_eq!(ago(30.0), "30 s ago");
-        assert_eq!(ago(600.0), "10 min ago");
-        assert_eq!(ago(5400.0), "1.5 h ago");
-        assert_eq!(ago(2.0 * 86400.0), "2.0 d ago");
+    fn spans_and_intervals() {
+        assert_eq!(span(30.0), "30 s");
+        assert_eq!(span(35.0 * 60.0 + 20.0), "35 min");
+        assert_eq!(span(5.0 * 3600.0 + 39.0 * 60.0), "5 h 39 min");
+        assert_eq!(span(3.0 * 3600.0), "3 h");
+        assert_eq!(span(11.0 * 3600.0 + 120.0), "11 h");
+        assert_eq!(span(4.0 * 86400.0 + 6.0 * 3600.0), "4 d 6 h");
+        assert_eq!((interval(500), interval(1000), interval(5000)), ("500 ms".into(), "1 s".into(), "5 s".into()));
     }
 
     #[test]

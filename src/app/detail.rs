@@ -12,8 +12,6 @@ use crate::model::{Kind, ProcRow};
 use crate::sys::act::{self, Outcome};
 use crate::theme::{alpha, theme};
 
-const W: f32 = 384.;
-
 fn small_button(
     id: impl Into<gpui::ElementId>,
     key: Option<&str>,
@@ -21,41 +19,26 @@ fn small_button(
     color: gpui::Hsla,
     cx: &Context<AmApp>,
 ) -> gpui::Stateful<Div> {
-    let t = theme(cx);
-    let s2 = t.surface_2;
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(8.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .border_1()
-        .border_color(t.line)
-        .rounded(t.radius)
-        .text_color(color)
-        .font_family(t.font_sans.clone())
-        .font_weight(FontWeight::MEDIUM)
-        .text_size(px(11.5))
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(move |s| s.bg(s2))
-        .when_some(key, |d, k| d.child(keycap(k.to_string(), cx)))
-        .child(text.into())
+    kit::button(id, text, false, cx).px(px(8.)).text_color(color).when_some(key, |d, k| d.child(keycap(k.to_string(), cx)))
 }
 
 pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
+    // in a narrow window the panel takes the list's place and has a way back to it
+    let narrow = app.widths.narrow;
+    let frame = if narrow {
+        div().flex_1().min_w_0()
+    } else {
+        div().w(px(app.widths.side())).flex_none().border_l_1().border_color(t.line)
+    };
+    let back = narrow.then(|| {
+        kit::icon_button("side-back", "icons/chevron_left.svg", 18., false, cx).ml(px(-10.)).on_click(cx.listener(|app, _, _, cx| {
+            app.side_open = false;
+            cx.notify();
+        }))
+    });
     let Some(r) = m.sel_row().cloned() else {
-        return div()
-            .w(px(W))
-            .flex_none()
-            .border_l_1()
-            .border_color(t.line)
-            .p(px(14.))
-            .child(sans("No process selected.", 12., cx).text_color(t.fg_muted))
-            .into_any_element();
+        return frame.px(px(20.)).py(px(18.)).children(back).child(sans("Nothing ran at this moment.", 13., cx).text_color(t.subtle)).into_any_element();
     };
     let thread = r.kind == Kind::Thread;
     let owner = r.owner_pid();
@@ -68,7 +51,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
 
     let tabs = div().px(px(14.)).child(div().flex().justify_between().border_b_1().border_color(t.line).children(DetailTab::ALL.iter().map(|tab| {
         let on = app.dtab == *tab;
-        let (name, key) = tab.label();
+        let name = tab.label();
         let tab = *tab;
         div()
             .id(("dtab", tab as usize))
@@ -77,15 +60,13 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
             .flex()
             .items_center()
             .gap(px(4.))
-            .border_b_2()
-            .border_color(if on { t.accent } else { gpui::transparent_black() })
-            .text_color(if on { t.fg } else { t.fg_muted })
+            .border_b_1()
+            .border_color(if on { t.strong } else { gpui::transparent_black() })
+            .text_color(if on { t.strong } else { t.subtle })
             .font_family(t.font_sans.clone())
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(11.))
+            .text_size(px(12.))
             .cursor_pointer()
             .child(name)
-            .child(mono(key, 9., cx).text_color(t.fg_muted))
             .on_click(cx.listener(move |app, _, window, cx| app.apply(Action::Tab(tab), window, cx)))
     })));
 
@@ -118,7 +99,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                     .child(mono(r.nice.to_string(), 13., cx).font_weight(FontWeight::MEDIUM).min_w(px(28.)).flex().justify_center())
                     .child(small_button("nice+", Some("F8"), "nice +", t.fg, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Nice(1), w, cx))))
                     .child(kit::spacer())
-                    .child(small_button("kill", Some("F9"), "signal…", t.err, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Kill, w, cx)))),
+                    .child(small_button("kill", Some("F9"), "signal…", t.strong, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Kill, w, cx)))),
             )
             .child(
                 div()
@@ -137,11 +118,7 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
             ),
     );
 
-    div()
-        .w(px(W))
-        .flex_none()
-        .border_l_1()
-        .border_color(t.line)
+    frame
         .flex()
         .flex_col()
         .min_h_0()
@@ -156,9 +133,10 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                 .child(
                     div()
                         .flex()
-                        .items_end()
+                        .items_center()
                         .gap(px(10.))
-                        .child(mono(r.name.to_string(), 15., cx).font_weight(FontWeight::SEMIBOLD))
+                        .children(back)
+                        .child(mono(r.name.to_string(), 15., cx).font_weight(FontWeight::MEDIUM))
                         .child(mono(format!("{} {}", if thread { "tid" } else { "pid" }, r.pid), 11., cx).text_color(t.fg_muted)),
                 )
                 .child(
@@ -513,7 +491,7 @@ fn affinity(app: &AmApp, m: &Moment, pid: u32, cx: &mut Context<AmApp>) -> AnyEl
                     .justify_center()
                     .border_1()
                     .border_color(if on { t.accent } else { t.line })
-                    .rounded(t.radius)
+                    .rounded(kit::R_SM)
                     .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
                     .when(!on, |d| d.text_color(t.fg_muted))
                     .font_family(t.font_mono.clone())
@@ -560,7 +538,7 @@ fn io(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
             cx.notify();
         }
     };
-    let classes = div().flex().gap(px(2.)).p(px(2.)).border_1().border_color(t.line).rounded(t.radius).children(
+    let classes = div().flex().gap(px(2.)).p(px(2.)).border_1().border_color(t.line).rounded(kit::R_SM).children(
         [(1u8, "realtime"), (2, "best-effort"), (3, "idle")].map(|(c, name)| {
             let on = cur.class == c;
             let f = set(c, cur.level);
@@ -570,7 +548,7 @@ fn io(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
                 .px(px(10.))
                 .flex()
                 .items_center()
-                .rounded(t.radius)
+                .rounded(kit::R_SM)
                 .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
                 .when(!on, |d| d.text_color(t.fg_muted))
                 .font_family(t.font_sans.clone())
@@ -593,7 +571,7 @@ fn io(app: &AmApp, pid: u32, cx: &mut Context<AmApp>) -> AnyElement {
             .justify_center()
             .border_1()
             .border_color(t.line)
-            .rounded(t.radius)
+            .rounded(kit::R_SM)
             .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
             .when(!on, |d| d.text_color(t.fg_muted))
             .when(cur.class == 3, |d| d.opacity(0.35))

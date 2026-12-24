@@ -19,7 +19,7 @@ use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px
 
 use crate::theme::{Theme, ThemeName};
 
-const USAGE: &str = "usage: ashd-am [--theme ash|ink|midnight|moss|lumen] [--record | --record-power [SECONDS]]
+const USAGE: &str = "usage: ashd-am [--theme lumen|ash] [--record | --record-power [SECONDS]]
 
   --theme NAME          fixed theme (default: follow $XDG_STATE_HOME/ashd/theme)
   --record              no window: sample everything and keep the on-disk history
@@ -82,7 +82,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
                 app_id: Some("ashd-am".into()),
-                window_min_size: Some(size(px(900.), px(560.))),
+                window_min_size: Some(size(px(600.), px(560.))),
                 ..Default::default()
             },
             move |window, cx| {

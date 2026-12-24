@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px};
+use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*};
 
 use crate::columns::{self, ColId};
 use crate::history::{History, ProcSeries, SysSeries, Window as TimeWindow};
@@ -26,7 +26,7 @@ use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode, PromptKind};
 use crate::model::{Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
 use crate::power::{self, PowerSeries};
 use crate::sampler::{self, Cmd};
-use crate::settings::{PRESETS, Settings};
+use crate::settings::{LAYOUTS, RangeKind, Settings};
 use crate::sys::act::{self, Outcome, Strace};
 use crate::sys::inspect::{self, Inspect};
 use crate::table::{self, Filter, VisRow};
@@ -41,7 +41,6 @@ pub struct Moment {
     pub t: f64,
     pub idx: usize,
     pub live: bool,
-    pub mode: &'static str,
     pub frame: SysFrame,
     pub rows: Arc<Vec<ProcRow>>,
     /// False when no per-process history reaches the cursor.
@@ -102,8 +101,13 @@ pub struct AmApp {
     pub setup_tab: usize,
     pub setup_screen: usize,
     pub dtab: DetailTab,
+    /// Narrow windows only: the panel of the chosen process is open over the list.
+    pub side_open: bool,
     pub iface: usize,
+    /// What the last action did, shown in the footer for a few seconds.
     pub toast: Option<(String, Instant)>,
+    /// The window's width class, taken at every render.
+    pub widths: kit::Widths,
     pub scroll_top: usize,
     pub body_rows: Rc<Cell<usize>>,
     /// Width of the process table (measured while painting; 0 until then).
@@ -164,7 +168,7 @@ impl AmApp {
                     if strace_new {
                         cx.notify();
                     }
-                    if app.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_millis(2800)) {
+                    if app.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(6)) {
                         app.toast = None;
                         cx.notify();
                     }
@@ -207,8 +211,10 @@ impl AmApp {
             setup_tab: 0,
             setup_screen: 0,
             dtab: DetailTab::Info,
+            side_open: false,
             iface: 0,
             toast: None,
+            widths: kit::Widths::of(1232.),
             scroll_top: 0,
             body_rows: Rc::new(Cell::new(20)),
             table_w: Rc::new(Cell::new(0.)),
@@ -361,16 +367,6 @@ impl AmApp {
             }
             None => (now, win.n - 1),
         };
-        let mode = if self.hover.is_some() {
-            "preview"
-        } else if self.paused && self.cursor.is_none() {
-            "paused"
-        } else if live {
-            "live"
-        } else {
-            "history"
-        };
-
         let mut have_rows = true;
         let (frame, rows) = if live {
             let frame = snap.as_ref().map(|s| s.frame.clone()).unwrap_or_default();
@@ -478,7 +474,7 @@ impl AmApp {
             });
         }
 
-        Moment { now, win, t, idx, live, mode, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap }
+        Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap }
     }
 
     /// A system battery exists (everything battery-related is hidden otherwise).
@@ -573,14 +569,10 @@ impl AmApp {
             Action::SelLast => self.move_sel(m, m.vis.len() as isize - 1),
             Action::Cursor(d) => self.set_cursor_idx(m, m.idx as isize + d as isize),
             Action::WiderRange => {
-                self.s.range = self.s.range.wider();
-                self.cursor = None;
-                self.save_settings(cx);
+                self.set_range(self.s.range.wider(), cx);
             }
             Action::NarrowerRange => {
-                self.s.range = self.s.range.narrower();
-                self.cursor = None;
-                self.save_settings(cx);
+                self.set_range(self.s.range.narrower(), cx);
             }
             Action::Pause => {
                 self.paused = !self.paused;
@@ -615,6 +607,10 @@ impl AmApp {
             Action::UserMenu => {
                 self.mi = 0;
                 self.open_modal(Modal::User);
+            }
+            Action::LayoutMenu => {
+                self.mi = self.s.layout().unwrap_or(0);
+                self.open_modal(Modal::Layout);
             }
             Action::Kill => {
                 self.sig = 15;
@@ -680,6 +676,7 @@ impl AmApp {
                 self.s.screen = if a == Action::NextScreen { (self.s.screen + 1) % n } else { (self.s.screen + n - 1) % n };
                 self.save_settings(cx);
             }
+            Action::ClearFilter if self.widths.narrow && self.side_open => self.side_open = false,
             Action::ClearFilter => {
                 self.filter.clear();
                 self.search.clear();
@@ -737,6 +734,7 @@ impl AmApp {
             Action::ModalMove(d) => match self.modal {
                 Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
                 Some(Modal::User) => self.mi = (self.mi as i32 + d).clamp(0, self.user_list(m).len() as i32 - 1).max(0) as usize,
+                Some(Modal::Layout) => self.mi = (self.mi as i32 + d).clamp(0, LAYOUTS.len() as i32 - 1) as usize,
                 Some(Modal::Sort) => self.mi = (self.mi as i32 + d).clamp(0, cols.len() as i32 - 1) as usize,
                 _ => {}
             },
@@ -746,6 +744,10 @@ impl AmApp {
                     let list = self.user_list(m);
                     self.user = list.get(self.mi).and_then(|u| u.0);
                     self.modal = None;
+                }
+                Some(Modal::Layout) => {
+                    self.modal = None;
+                    self.set_layout(self.mi, cx);
                 }
                 Some(Modal::Sort) => {
                     self.s.sort = cols[self.mi.min(cols.len() - 1)];
@@ -787,11 +789,43 @@ impl AmApp {
         cx.notify();
     }
 
-    pub fn next_preset(&mut self, cx: &mut Context<Self>) {
-        self.s.preset = (self.s.preset + 1) % PRESETS.len();
-        self.s.boxes = PRESETS[self.s.preset].1;
+    pub fn set_range(&mut self, r: RangeKind, cx: &mut Context<Self>) {
+        self.s.range = r;
+        self.cursor = None;
+        self.hover = None;
         self.save_settings(cx);
         cx.notify();
+    }
+
+    /// Show the parts of one of the named layouts.
+    pub fn set_layout(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.s.boxes = LAYOUTS[i.min(LAYOUTS.len() - 1)].1;
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// A line of the open dropdown: the pointer moves the same highlight as the arrows, a
+    /// click picks it like Enter (`Action::ModalPick` with `mi` on it).
+    pub fn menu_item(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        i: usize,
+        text: impl Into<gpui::SharedString>,
+        note: impl Into<gpui::SharedString>,
+        checked: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        kit::menu_item(id, text, note, checked, self.mi == i, cx)
+            .on_mouse_move(cx.listener(move |app, _, _, cx| {
+                if app.mi != i {
+                    app.mi = i;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.mi = i;
+                app.apply(Action::ModalPick, window, cx);
+            }))
     }
 
     pub fn screens_changed(&mut self, cx: &mut Context<Self>) {
@@ -910,6 +944,7 @@ impl AmApp {
 
     pub fn set_tab(&mut self, tab: DetailTab, m: &Moment, cx: &mut Context<Self>) {
         self.dtab = tab;
+        self.side_open = true;
         if let Some(r) = m.sel_row() {
             let pid = r.owner_pid();
             if tab != DetailTab::Info {
@@ -956,6 +991,7 @@ impl AmApp {
 
     pub fn select_pid(&mut self, pid: u32, cx: &mut Context<Self>) {
         self.sel = Some(pid);
+        self.side_open = true;
         self.follow = None;
         if self.dtab != DetailTab::Info && self.inspect.as_ref().is_none_or(|i| i.pid != pid) {
             self.load_inspect(pid, cx);
@@ -967,6 +1003,7 @@ impl AmApp {
 impl Render for AmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
+        self.widths = kit::Widths::of(f32::from(window.viewport_size().width));
         let m = self.moment();
         // detail data follows the selection
         if let Some(r) = m.sel_row() {
@@ -976,6 +1013,7 @@ impl Render for AmApp {
             }
         }
         let boxes = self.s.boxes;
+        let only_side = self.widths.narrow && self.side_open;
         div()
             .id("ashd-am")
             .key_context("AshdAm")
@@ -986,34 +1024,33 @@ impl Render for AmApp {
             .relative()
             .flex()
             .flex_col()
-            .bg(t.surface)
+            .bg(t.bg)
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
             .overflow_hidden()
-            .child(top::title_bar(self, &m, cx))
-            .child(top::toolbar(self, &m, cx))
+            .child(top::render(self, &m, cx))
             .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .mt(px(8.))
-                    .border_t_1()
-                    .border_color(t.line)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .when(boxes.hist, |d| d.child(charts::render(self, &m, window, cx)))
-                            .child(procs::render(self, &m, window, cx)),
-                    )
-                    .child(detail::render(self, &m, cx)),
+                    .relative()
+                    .when(!only_side, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .when(boxes.hist, |d| d.child(charts::render(self, &m, window, cx)))
+                                .child(procs::render(self, &m, window, cx)),
+                        )
+                    })
+                    .when(!self.widths.narrow || only_side, |d| d.child(detail::render(self, &m, cx))),
             )
             .child(overlays::bottom_bar(self, &m, cx))
-            .children(overlays::toast(self, cx))
+            .when(self.modal.is_some_and(Modal::is_menu), |d| d.child(overlays::click_away(cx)))
             .children(overlays::modal(self, &m, cx))
     }
 }

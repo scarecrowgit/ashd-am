@@ -80,8 +80,17 @@ pub enum Modal {
     Help,
     User,
     Sort,
+    /// The layout dropdown in the top line.
+    Layout,
     /// Battery usage and health (only on a machine with a battery).
     Battery,
+}
+
+impl Modal {
+    /// A dropdown under its button, not a dialog over a scrim.
+    pub fn is_menu(self) -> bool {
+        matches!(self, Modal::Layout)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,15 +113,15 @@ pub enum DetailTab {
 
 impl DetailTab {
     pub const ALL: [DetailTab; 7] = [DetailTab::Info, DetailTab::Files, DetailTab::Env, DetailTab::Trace, DetailTab::Locks, DetailTab::Affinity, DetailTab::Io];
-    pub fn label(self) -> (&'static str, &'static str) {
+    pub fn label(self) -> &'static str {
         match self {
-            DetailTab::Info => ("Info", "⏎"),
-            DetailTab::Files => ("Files", "l"),
-            DetailTab::Env => ("Env", "e"),
-            DetailTab::Trace => ("strace", "s"),
-            DetailTab::Locks => ("Locks", "x"),
-            DetailTab::Affinity => ("Affinity", "a"),
-            DetailTab::Io => ("I/O", "i"),
+            DetailTab::Info => "Info",
+            DetailTab::Files => "Files",
+            DetailTab::Env => "Env",
+            DetailTab::Trace => "Trace",
+            DetailTab::Locks => "Locks",
+            DetailTab::Affinity => "Cores",
+            DetailTab::Io => "Disk",
         }
     }
 }
@@ -149,6 +158,7 @@ pub enum Action {
     NextMatch,
     SortMenu,
     UserMenu,
+    LayoutMenu,
     Battery,
     Kill,
     Quit,
@@ -222,7 +232,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     Key::Enter => Some(A::ModalPick),
                     _ => None,
                 },
-                Modal::User | Modal::Sort => match p.key {
+                Modal::User | Modal::Sort | Modal::Layout => match p.key {
                     Key::Down => Some(A::ModalMove(1)),
                     Key::Up => Some(A::ModalMove(-1)),
                     Key::Enter => Some(A::ModalPick),

@@ -436,7 +436,6 @@ pub struct GpuInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Machine {
     pub host: String,
-    pub me: String,
     pub me_uid: u32,
     pub cpu_model: String,
     pub phys_cores: usize,

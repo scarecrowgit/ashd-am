@@ -7,7 +7,7 @@ use super::kit::{self, check, keycap, label, mono, sans};
 use super::{AmApp, Moment};
 use crate::columns::{self, ColId};
 use crate::keymap::{Action, HELP, HELP_BATTERY, Modal, PromptKind};
-use crate::settings::{CpuStyle, DISPLAY_OPTS, INTERVALS, PRESETS};
+use crate::settings::{CpuStyle, DISPLAY_OPTS, INTERVALS, LAYOUTS};
 use crate::sys::act::{SIGNALS, signal_name};
 use crate::theme::{ThemeName, alpha, palette, theme};
 
@@ -47,110 +47,122 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
             )
             .into_any_element();
     }
-    let keys: [(&str, &str, Action); 10] = [
-        ("F1", "Help", Action::Help),
-        ("F2", "Setup", Action::Setup),
-        ("F3", "Search", Action::Search),
-        ("F4", "Filter", Action::Filter),
-        ("F5", if app.s.display.tree { "List" } else { "Tree" }, Action::ToggleTree),
-        ("F6", "SortBy", Action::SortMenu),
-        ("F7", "Nice −", Action::Nice(-1)),
-        ("F8", "Nice +", Action::Nice(1)),
-        ("F9", "Kill", Action::Kill),
-        ("F10", "Quit", Action::Quit),
+    // (key, name, action, dropped when there is little room)
+    let mut keys: Vec<(&str, &str, Action, bool)> = vec![
+        ("F1", "Keys", Action::Help, false),
+        ("F2", "Setup", Action::Setup, false),
+        ("F3", "Find", Action::Filter, false),
+        ("F5", if app.s.display.tree { "List" } else { "Tree" }, Action::ToggleTree, true),
+        ("F6", "Order", Action::SortMenu, true),
+        ("F7", "Nice −", Action::Nice(-1), true),
+        ("F8", "Nice +", Action::Nice(1), true),
+        ("F9", "Stop", Action::Kill, false),
     ];
+    if app.has_battery() {
+        keys.push(("B", "Battery", Action::Battery, false));
+    }
+    keys.push(("F10", "Quit", Action::Quit, false));
+    // the state gives way in a narrower window, but what an action did (or why it did not)
+    // is always said: then some keys give way to it
+    let said = app.toast.as_ref().map(|t| t.0.clone());
+    let few = app.widths.narrow || (app.widths.mid && said.is_some());
+    let state = said.or_else(|| (!app.widths.mid).then(|| state_text(app, m)));
+    let (strong, s1) = (t.strong, t.surface);
     div()
-        .h(px(30.))
+        .h(px(36.))
         .flex_none()
         .flex()
         .items_center()
         .gap(px(2.))
-        .px(px(8.))
+        .pl(px(14.))
+        .pr(px(16.))
         .border_t_1()
         .border_color(t.line)
-        .children(keys.into_iter().enumerate().map(|(i, (k, name, a))| {
+        .text_size(px(13.))
+        .whitespace_nowrap()
+        .children(keys.into_iter().enumerate().filter(|(_, k)| !(few && k.3)).map(|(i, (k, name, a, _))| {
             div()
                 .id(("fkey", i))
-                .h(px(22.))
+                .h(px(26.))
+                .pl(px(6.))
+                .pr(px(8.))
                 .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(7.))
+                .rounded(kit::R_SM)
+                .text_color(t.fg_muted)
+                .hover(move |s| s.text_color(strong).bg(s1))
                 .cursor_pointer()
-                .child(div().flex().items_center().pl(px(8.)).pr(px(4.)).child(mono(k, 11., cx).font_weight(FontWeight::MEDIUM)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .pl(px(6.))
-                        .pr(px(10.))
-                        .min_w(px(50.))
-                        .bg(t.surface_2)
-                        .text_color(t.fg_muted)
-                        .font_family(t.font_sans.clone())
-                        .text_size(px(11.5))
-                        .child(name),
-                )
+                .child(keycap(k, cx))
+                .child(name)
                 .on_click(cx.listener(move |app, _, w, cx| app.apply(a.clone(), w, cx)))
         }))
-        .child(kit::spacer())
-        .child(
-            mono(
-                if app.has_battery() {
-                    "←→ cursor · ⇧←→ ×10 · { } range · ↑↓ select · H K threads · u user · P M T sort · I invert · l e s x a i panels · B battery"
-                } else {
-                    "←→ cursor · ⇧←→ ×10 · { } range · ↑↓ select · H K threads · u user · P M T sort · I invert · l e s x a i panels"
-                },
-                10.,
-                cx,
-            )
-                .text_color(t.fg_muted)
-                .overflow_hidden(),
-        )
+        .children(state.map(|s| {
+            div().flex_1().min_w_0().pl(px(12.)).flex().justify_end().child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(t.subtle).child(s))
+        }))
         .into_any_element()
 }
 
-pub fn toast(app: &AmApp, cx: &Context<AmApp>) -> Option<AnyElement> {
-    let (text, _) = app.toast.as_ref()?;
-    let t = theme(cx);
-    Some(
-        div()
-            .absolute()
-            .right(px(400.))
-            .bottom(px(64.))
-            .px(px(12.))
-            .py(px(8.))
-            .bg(t.surface_2)
-            .border_1()
-            .border_l_2()
-            .border_color(t.line)
-            .child(div().absolute().left(px(-2.)).top_0().bottom_0().w(px(2.)).bg(t.accent))
-            .child(mono(text.clone(), 11.5, cx))
-            .into_any_element(),
-    )
+/// The right end of the footer when nothing was just done.
+fn state_text(app: &AmApp, m: &Moment) -> String {
+    if app.paused {
+        return "Paused".into();
+    }
+    match app.follow {
+        Some(pid) => format!("Following {}", m.rows.iter().find(|r| r.pid == pid).map(|r| r.name.to_string()).unwrap_or_else(|| pid.to_string())),
+        None => format!("Reads every {}", crate::format::interval(app.s.interval_ms)),
+    }
 }
 
+/// A dialog card: big title, close button, the light along its top edge. `hint` is a quiet
+/// line of keys before the close button (may be empty).
 pub(super) fn dialog(title: &str, hint: &str, width: f32, cx: &mut Context<AmApp>) -> Div {
     let t = theme(cx).clone();
-    div().w(px(width)).bg(t.surface).border_1().border_color(t.accent).rounded(t.radius).flex().flex_col().occlude().child(
-        div()
-            .h(px(36.))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(14.))
-            .border_b_1()
-            .border_color(t.line)
-            .child(sans(title.to_string(), 13., cx).font_weight(FontWeight::SEMIBOLD))
-            .child(kit::spacer())
-            .child(mono(hint.to_string(), 10.5, cx).text_color(t.fg_muted))
-            .child(
-                div()
-                    .id("close")
-                    .cursor_pointer()
-                    .text_color(t.fg_muted)
-                    .text_size(px(14.))
-                    .child("×")
-                    .on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx))),
-            ),
+    div()
+        .w(px(width))
+        .min_w_0()
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.line_2)
+        .rounded(kit::R_XL)
+        .flex()
+        .flex_col()
+        .occlude()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(18.))
+                .pl(px(28.))
+                .pr(px(20.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(26.))
+                        .line_height(px(32.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.strong)
+                        .whitespace_nowrap()
+                        .child(title.to_string()),
+                )
+                .child(sans(hint.to_string(), 13., cx).text_color(t.subtle))
+                .child(kit::icon_button("close", "icons/close.svg", 18., false, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx)))),
+        )
+}
+
+/// Under an open dropdown: a press anywhere else closes it (and does nothing else).
+pub fn click_away(cx: &mut Context<AmApp>) -> impl IntoElement {
+    let close = |app: &mut AmApp, _: &gpui::MouseDownEvent, _: &mut gpui::Window, cx: &mut Context<AmApp>| {
+        app.modal = None;
+        cx.notify();
+    };
+    gpui::deferred(
+        div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, cx.listener(close)).on_mouse_down(MouseButton::Right, cx.listener(close)),
     )
+    .with_priority(1)
 }
 
 pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<AnyElement> {
@@ -162,6 +174,8 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
         Modal::Battery => super::battery::view(app, m, cx),
         Modal::User => user(app, m, cx),
         Modal::Sort => sort(app, cx),
+        // dropdowns are drawn by the bar their button is in
+        Modal::Layout => return None,
     };
     Some(
         div()
@@ -170,14 +184,15 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
             .flex()
             .items_center()
             .justify_center()
-            .child(div().id("scrim").absolute().inset_0().bg(gpui::hsla(60. / 360., 0.05, 0.04, 0.62)).on_mouse_down(
+            .child(div().id("scrim").absolute().inset_0().bg(alpha(theme(cx).bg, 0.66)).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
                     app.modal = None;
                     cx.notify();
                 }),
             ))
-            .child(body)
+            // the edge lies over the card's own border, which is painted after its children
+            .child(div().relative().max_w(gpui::relative(0.98)).flex().child(body).child(kit::lit_edge(cx)))
             .into_any_element(),
     )
 }
@@ -236,36 +251,9 @@ fn kill(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         .child(div().font_family(t.font_sans.clone()).text_size(px(11.)).text_color(t.fg_muted).child(format!("{hint}. Tagged processes all get the signal.")))
         .child(kit::spacer())
         .child(
-            div()
-                .id("send")
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(t.accent)
-                .text_color(t.on_accent)
-                .font_family(t.font_sans.clone())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .child(format!("send SIG{}", signal_name(app.sig)))
-                .on_click(cx.listener(|app, _, w, cx| app.apply(Action::ModalPick, w, cx))),
+            kit::button("send", format!("Send {}", signal_name(app.sig)), true, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::ModalPick, w, cx))),
         )
-        .child(
-            div()
-                .id("cancel")
-                .h(px(30.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(t.line)
-                .font_family(t.font_sans.clone())
-                .text_size(px(12.))
-                .cursor_pointer()
-                .child("cancel")
-                .on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx))),
-        );
+        .child(kit::button("cancel", "Cancel", false, cx).on_click(cx.listener(|app, _, w, cx| app.apply(Action::Close, w, cx))));
     dialog("Send signal", "↑↓←→ or type the number · Enter send · Esc", 640., cx).child(div().flex().min_h_0().child(cols).child(side))
 }
 
@@ -404,9 +392,9 @@ fn check_row(id: (&'static str, usize), on: bool, text: &str, key: &str, cx: &Co
         .font_family(t.font_sans.clone())
         .text_size(px(12.))
         .cursor_pointer()
-        .child(check(on, 14., cx))
         .child(div().flex_1().child(text.to_string()))
         .when(!key.is_empty(), |d| d.child(keycap(key.to_string(), cx)))
+        .child(kit::toggle(on, cx))
 }
 
 fn stepper(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
@@ -535,11 +523,12 @@ fn setup_meters(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                 .child(sans("detailed cpu time splits bars into usr / sys / nice / irq", 11., cx).text_color(t.fg_muted)),
         )
         .child(
-            div().flex().items_center().gap(px(10.)).mt(px(10.)).child(sans("Layout preset", 12., cx)).child(
-                kit::tool_button("preset2", None, format!("preset {} · {}", app.s.preset + 1, PRESETS[app.s.preset].0), t.line, t.fg, cx)
-                    .h(px(26.))
-                    .on_click(cx.listener(|app, _, _, cx| app.next_preset(cx))),
-            ),
+            div().flex().items_center().gap(px(10.)).mt(px(10.)).child(sans("Layout", 12., cx)).child(kit::seg(cx).children(
+                LAYOUTS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| kit::seg_button(("lay2", i), *name, app.s.layout() == Some(i), cx).on_click(cx.listener(move |app, _, _, cx| app.set_layout(i, cx)))),
+            )),
         )
         .into_any_element()
 }
