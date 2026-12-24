@@ -392,8 +392,8 @@ impl Stretch {
     }
 }
 
-/// Discharges that dropped at least `min_drop` %, and the one still going on whatever it
-/// dropped; oldest first. Missing samples inside one count as no data, not as its end, unless
+/// Discharges that dropped at least `min_drop` %, and the one still going on from
+/// 1 %; oldest first. Missing samples inside one count as no data, not as its end, unless
 /// the pack is fuller after them (or after a suspend): then it was charged meanwhile.
 pub fn discharges(frames: &[PowerFrame], min_drop: f32) -> Vec<Stretch> {
     let mut out = Vec::new();
@@ -433,7 +433,9 @@ pub fn discharges(frames: &[PowerFrame], min_drop: f32) -> Vec<Stretch> {
             out.push(c);
         }
     }
-    if let Some((c, _)) = cur {
+    if let Some((c, _)) = cur
+        && c.drop() >= 1.0
+    {
         out.push(Stretch { open: true, ..c });
     }
     out
