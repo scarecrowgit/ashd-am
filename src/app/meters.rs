@@ -82,8 +82,8 @@ pub fn render(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                 Box_::Cpu => cpu(app, m, &grid, room, &t, cx),
                 Box_::Mem => mem(m, w, room, &t, cx),
                 Box_::Net => net(app, m, room, &t, cx),
-                Box_::Gpu => gpu(m, w, room, &t, cx),
-                Box_::Disk => disks(m, w, room, &t, cx),
+                Box_::Gpu => gpu(app, m, room, &t, cx),
+                Box_::Disk => disks(app, m, room, &t, cx),
                 Box_::Bat | Box_::Hist => battery(app, m, w, room, &t, cx),
             };
             (wide, mid, load)
@@ -380,8 +380,10 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, room: f32, t: &Theme, cx: &Cont
     // facts on the right of the head, each with how early it gives way when they do not fit
     let mut facts: Vec<(String, u8)> = Vec::new();
     if !gone {
-        if w.wide {
-            facts.extend([(format!("programs {}", one(f.usr)), 5), (format!("kernel {}", one(f.sys)), 5), (format!("rest {}", one(f.nice + f.irq)), 5)]);
+        // a wide window has room for it; asked for in Setup it is the last to go
+        if w.wide || o.detail {
+            let early = if o.detail { 0 } else { 5 };
+            facts.extend([("programs", f.usr), ("kernel", f.sys), ("rest", f.nice + f.irq)].map(|(n, v)| (format!("{n} {}", one(v)), early)));
         }
         if !w.mid && o.freq {
             facts.extend(f.freq.map(|g| (format!("{g:.1} GHz"), 3)));
@@ -457,7 +459,7 @@ fn cpu(app: &AmApp, m: &Moment, grid: &CoreGrid, room: f32, t: &Theme, cx: &Cont
         };
         let right = match (several, f.dtemp.get(i)) {
             (false, _) => format!("{} threads", die.len()),
-            _ if gone => NONE.into(),
+            _ if gone && o.temp => NONE.into(),
             (true, Some(c)) if o.temp => celsius(*c),
             _ => String::new(),
         };
@@ -592,8 +594,8 @@ fn net(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &mut Context<AmApp>) -
 
 // ── graphics ──────────────────────────────────────────────────────────────────────────────
 
-fn gpu(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
-    let gone = gone(m);
+fn gpu(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
+    let (w, o, gone) = (app.widths, &app.s.display, gone(m));
     let info = m.snap.as_ref().and_then(|s| s.machine.gpu.clone()).unwrap_or_default();
     // a frame without the card is a moment without its numbers
     let none = gone || m.frame.gpu.is_none();
@@ -601,19 +603,21 @@ fn gpu(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load
     let color = t.prism[3];
     let fmt = RowFmt { name: 38., value: 50., color, w, room };
     let r = |name: &str, v: String, share: Option<f32>| if none { row(name, NONE, share.map(|_| 0.0)) } else { row(name, v, share) };
-    let clock = r(
-        "Clock",
-        if g.sclk >= 1000. { format!("{:.1} GHz", g.sclk / 1000.) } else { format!("{:.0} MHz", g.sclk) },
-        (info.clock_max > 0.).then(|| g.sclk / info.clock_max),
-    );
+    let clock = o.freq.then(|| {
+        r(
+            "Clock",
+            if g.sclk >= 1000. { format!("{:.1} GHz", g.sclk / 1000.) } else { format!("{:.0} MHz", g.sclk) },
+            (info.clock_max > 0.).then(|| g.sclk / info.clock_max),
+        )
+    });
     let engine = |name: &str, v: Option<f32>| v.map(|v| r(name, percent(v), Some(v / 100.)));
     let mut rows: Vec<Row> = Vec::new();
     rows.extend(engine("Video", g.video));
     if info.integrated {
         // the chip has no meter of its own: RAPL's share of the package, when it is there
         let power = m.snap.as_ref().and_then(|s| s.rapl).filter(|_| m.live).map(|r| r.gpu).or_else(|| m.power.as_ref().and_then(|p| p.gpu_w));
-        rows.extend(power.map(|p| r("Power", format!("{} W", format::watts(p as f64)), None)));
-        rows.push(clock);
+        rows.extend(power.filter(|_| o.watts).map(|p| r("Power", format!("{} W", format::watts(p as f64)), None)));
+        rows.extend(clock);
         if !none {
             rows.extend(engine("3D", Some(g.util)));
         }
@@ -623,15 +627,20 @@ fn gpu(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load
         if none || g.vram_total > 0. {
             rows.push(r("VRAM", format!("{}/{:.0}G", short(g.vram_used), g.vram_total), Some(g.vram_used / g.vram_total.max(0.001))));
         }
-        let cap = g.power_cap > 0.;
-        let watts = if cap { format!("{:.0}/{:.0}W", g.power, g.power_cap) } else { format!("{:.0}W", g.power) };
-        rows.push(r("Power", watts, (none || cap).then(|| g.power / g.power_cap.max(1.))));
-        rows.push(clock);
-        rows.push(r("Heat", celsius(g.temp), Some(g.temp / 110.)));
+        if o.watts {
+            let cap = g.power_cap > 0.;
+            let watts = if cap { format!("{:.0}/{:.0}W", g.power, g.power_cap) } else { format!("{:.0}W", g.power) };
+            rows.push(r("Power", watts, (none || cap).then(|| g.power / g.power_cap.max(1.))));
+        }
+        rows.extend(clock);
+        if o.temp {
+            rows.push(r("Heat", celsius(g.temp), Some(g.temp / 110.)));
+        }
         rows.extend(info.fan_max.map(|max| r("Fan", format!("{:.0} rpm", g.fan), (max > 0.).then(|| g.fan / max))));
     }
     let (left, right) = match (info.integrated, none) {
         (true, _) => (info.name.clone(), "in the chip".to_string()),
+        (false, _) if !o.temp => (info.driver.clone(), String::new()),
         (false, true) => (info.driver.clone(), NONE.into()),
         (false, false) => (info.driver.clone(), celsius(g.temp)),
     };
@@ -656,8 +665,8 @@ fn mount_name(dir: &str, home: &str) -> String {
     removable.or_else(|| dir.strip_prefix("/media/")).or_else(|| dir.strip_prefix("/mnt/")).unwrap_or(dir).to_string()
 }
 
-fn disks(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
-    let (f, gone) = (&m.frame, gone(m));
+fn disks(app: &AmApp, m: &Moment, room: f32, t: &Theme, cx: &Context<AmApp>) -> Load {
+    let (f, w, gone) = (&m.frame, app.widths, gone(m));
     let color = t.prism[4];
     let fmt = RowFmt { name: 66., value: 58., color, w, room };
     let keep = |mut r: Row| {
@@ -684,7 +693,7 @@ fn disks(m: &Moment, w: Widths, room: f32, t: &Theme, cx: &Context<AmApp>) -> Lo
     }
     let disk = f.disk.as_ref().filter(|_| !gone);
     let spare = ROWS - 2 - rows.len();
-    let heat = disk.and_then(|d| d.temp).map(|c| row("Heat", celsius(c), c / 100.0));
+    let heat = disk.and_then(|d| d.temp).filter(|_| app.s.display.temp).map(|c| row("Heat", celsius(c), c / 100.0));
     let wait = disk.and_then(|d| d.wait).map(|ms| row("Answers in", format!("{} ms", one(ms)), None));
     rows.extend(heat.into_iter().chain(wait).take(spare));
     for (name, v) in [("Read", f.dr), ("Write", f.dw)] {

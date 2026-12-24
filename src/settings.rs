@@ -84,7 +84,8 @@ pub struct Display {
     pub detail: bool,
     pub freq: bool,
     pub temp: bool,
-    /// The processor's watts, where they are measured.
+    /// The watts of the processor and the graphics, where they are measured. The battery's draw
+    /// stays: it is what its part is about.
     pub watts: bool,
     pub net_fixed: bool,
     pub mouse: bool,

@@ -44,9 +44,9 @@ pub enum Ctl {
 /// (what, column, row) on the page: only the order and neighbourhood count.
 type Place = (Ctl, i32, i32);
 
-/// The options shown: watts only where the processor's are measured.
+/// The options shown: watts only where some are measured, the processor's or a card's.
 fn options(app: &AmApp) -> Vec<(&'static str, &'static str, &'static str)> {
-    let watts = app.snap.as_ref().is_some_and(|s| s.rapl.is_some());
+    let watts = app.snap.as_ref().is_some_and(|s| s.rapl.is_some() || s.frame.gpu.as_ref().is_some_and(|g| g.power > 0.));
     DISPLAY_OPTS.into_iter().filter(|o| o.0 != "watts" || watts).collect()
 }
 
