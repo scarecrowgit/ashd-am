@@ -78,7 +78,7 @@ pub enum Modal {
     Sort,
     /// The layout dropdown in the top line.
     Layout,
-    /// Battery usage and health (only on a machine with a battery).
+    /// The battery view, in place of the whole window (only on a machine with a battery).
     Battery,
 }
 
@@ -240,7 +240,17 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     Key::Left => Some(A::SetupTab(-1)),
                     _ => None,
                 },
-                Modal::Help | Modal::Battery => None,
+                Modal::Help => None,
+                // battery: the arrows scroll
+                Modal::Battery => match p.key {
+                    Key::Down => Some(A::ModalMove(1)),
+                    Key::Up => Some(A::ModalMove(-1)),
+                    Key::PageDown => Some(A::ModalMove(10)),
+                    Key::PageUp => Some(A::ModalMove(-10)),
+                    Key::Home => Some(A::ModalMove(-1000)),
+                    Key::End => Some(A::ModalMove(1000)),
+                    _ => None,
+                },
             }
         }
         Mode::Main => {
@@ -449,6 +459,8 @@ mod tests {
         assert_eq!(m("b", "B", true), Some(Action::Battery));
         assert_eq!(m("6", "6", false), Some(Action::ToggleBox(Box_::Bat)));
         assert_eq!(action(Mode::Modal(Modal::Battery), key("b", Some("B"), true)), Some(Action::Close));
+        assert_eq!(action(Mode::Modal(Modal::Battery), key("b", Some("b"), false)), Some(Action::Close));
+        assert_eq!(action(Mode::Modal(Modal::Battery), key("down", None, false)), Some(Action::ModalMove(1)));
         assert_eq!(action(Mode::Modal(Modal::Battery), key("escape", None, false)), Some(Action::Close));
     }
 

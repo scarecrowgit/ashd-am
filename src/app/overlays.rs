@@ -137,9 +137,8 @@ pub fn modal(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Option<Any
         Modal::Kill => kill(app, m, cx),
         Modal::Setup => setup(app, cx),
         Modal::Help => help(app.has_battery(), cx),
-        Modal::Battery => super::battery::view(app, m, cx),
-        // dropdowns are drawn by the bar their button is in
-        Modal::User | Modal::Sort | Modal::Layout => return None,
+        // dropdowns are drawn by the bar their button is in, the battery view is the window
+        Modal::User | Modal::Sort | Modal::Layout | Modal::Battery => return None,
     };
     Some(
         div()
