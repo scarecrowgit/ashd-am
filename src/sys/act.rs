@@ -79,6 +79,16 @@ pub fn kill_exact(pid: u32, start: u64, sig: i32) -> Outcome {
     }
 }
 
+/// The nice value a process has right now.
+pub fn nice(pid: u32) -> Option<i32> {
+    // SAFETY: plain syscalls; -1 is a valid nice value, so errno tells an error.
+    unsafe {
+        *libc::__errno_location() = 0;
+        let n = libc::getpriority(libc::PRIO_PROCESS, pid);
+        (n != -1 || errno() == 0).then_some(n)
+    }
+}
+
 pub fn renice(pid: u32, nice: i32) -> Outcome {
     // SAFETY: setpriority has no memory arguments.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) } == 0 {

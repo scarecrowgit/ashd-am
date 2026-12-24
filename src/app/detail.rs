@@ -732,7 +732,7 @@ fn env(app: &AmApp, pid: u32, kernel: bool, cx: &mut Context<AmApp>) -> AnyEleme
             range
                 .filter_map(|i| v.get(i).map(|x| (i, x)))
                 .map(|(i, (k, x))| {
-                    let line = div().flex().min_w_0().child(num(k.clone(), ink, cx).flex_none()).child(num_cut(format!("={}", x.replace('\n', " ")), subtle, cx));
+                    let line = div().flex().min_w_0().child(num(k.clone(), ink, cx).flex_none()).child(num_cut(format!("={}", x), subtle, cx));
                     open_line(i, vec![], line, format!("{k}={x}"), cx)
                 })
                 .collect()

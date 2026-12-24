@@ -949,7 +949,8 @@ impl AmApp {
             self.toast("No process is chosen".into());
             return;
         };
-        let cur = m.rows.iter().find(|r| r.pid == first).map(|r| r.nice).unwrap_or(0);
+        // from the kernel: the rows are up to an interval old, and two quick presses are two steps
+        let cur = act::nice(first).or_else(|| m.rows.iter().find(|r| r.pid == first).map(|r| r.nice)).unwrap_or(0);
         let nice = (cur + d).clamp(-20, 19);
         let mut denied: Vec<u32> = Vec::new();
         let mut last = Outcome::Done;

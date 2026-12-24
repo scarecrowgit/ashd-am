@@ -32,7 +32,7 @@ pub fn parse_pid_stat(s: &str) -> Option<PidStat> {
         return None;
     }
     let pid = s[..open].trim().parse().ok()?;
-    let comm = s[open + 1..close].to_string();
+    let comm = crate::format::one_line(&s[open + 1..close]).into_owned();
     let rest: Vec<&str> = s[close + 1..].split_whitespace().collect();
     // rest[0] is field 3 (state).
     let f = |n: usize| rest.get(n - 3).copied().unwrap_or("0");

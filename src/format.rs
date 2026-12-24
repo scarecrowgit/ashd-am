@@ -73,6 +73,13 @@ pub fn span(sec: f64) -> String {
     }
 }
 
+/// Text of a process or a file as one line: control characters and line ends become spaces.
+/// GPUI panics when a line it shapes holds a newline, and command lines do hold them.
+pub fn one_line(s: &str) -> std::borrow::Cow<'_, str> {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if s.contains(breaks) { s.replace(breaks, " ").into() } else { s.into() }
+}
+
 /// How often it reads: `500 ms`, `1 s`.
 pub fn interval(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else { format!("{} s", ms / 1000) }
@@ -256,6 +263,13 @@ pub fn local_midnight(t: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_on_one_line() {
+        assert_eq!(one_line("sh -c while :\ndo\tsleep 1\r\ndone\u{1b}[0m"), "sh -c while : do sleep 1  done [0m");
+        assert_eq!(one_line("a\u{85}b\u{2028}c"), "a b c");
+        assert!(matches!(one_line("cargo test, 5 °C…"), std::borrow::Cow::Borrowed(_)));
+    }
 
     #[test]
     fn gib_matches_mock() {

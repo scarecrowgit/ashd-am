@@ -164,7 +164,7 @@ fn caption(left: impl IntoElement, right: String, t: &Theme) -> Div {
         .mb(px(3.))
         .flex()
         .justify_between()
-        .gap(px(10.))
+        .gap(px(6.))
         .font_family(t.font_mono.clone())
         .text_size(px(11.))
         .line_height(px(16.))

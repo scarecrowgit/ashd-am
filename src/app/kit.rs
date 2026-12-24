@@ -5,6 +5,7 @@ use gpui::{
     canvas, deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size, svg,
 };
 
+use crate::format::one_line;
 use crate::theme::{alpha, theme};
 
 /// Corners: small controls and keycaps, buttons, menus, cards.
@@ -40,16 +41,25 @@ impl Widths {
     }
 }
 
+/// `text` fit for one line, see [`one_line`].
+fn single(text: impl Into<SharedString>) -> SharedString {
+    let text: SharedString = text.into();
+    match one_line(&text) {
+        std::borrow::Cow::Owned(s) => s.into(),
+        _ => text,
+    }
+}
+
 /// Mono text.
 pub fn mono(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
     let t = theme(cx);
-    div().font_family(t.font_mono.clone()).text_size(px(size)).whitespace_nowrap().child(text.into())
+    div().font_family(t.font_mono.clone()).text_size(px(size)).whitespace_nowrap().child(single(text))
 }
 
 /// Sans text.
 pub fn sans(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
     let t = theme(cx);
-    div().font_family(t.font_sans.clone()).text_size(px(size)).whitespace_nowrap().child(text.into())
+    div().font_family(t.font_sans.clone()).text_size(px(size)).whitespace_nowrap().child(single(text))
 }
 
 /// One line of text that shrinks with its box and then ends in "…". Set size and line height
@@ -57,8 +67,14 @@ pub fn sans(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
 /// it never cuts one in a flexible box: here the text itself only makes the width, unseen,
 /// and what fits is painted over it.
 pub fn clipped(text: impl Into<SharedString>, color: Hsla) -> Div {
-    let text: SharedString = text.into();
-    let shown = text.clone();
+    fitted(vec![text.into()], color)
+}
+
+/// [`clipped`] with a choice: the first of `texts` (the longest one first) that fits, else the
+/// last one cut.
+pub fn fitted(texts: Vec<SharedString>, color: Hsla) -> Div {
+    let texts: Vec<SharedString> = texts.into_iter().map(single).collect();
+    let text = texts.first().cloned().unwrap_or_default();
     div().relative().min_w_0().overflow_hidden().whitespace_nowrap().child(div().text_color(gpui::transparent_black()).child(text)).child(
         canvas(
             |_, _, _| {},
@@ -70,11 +86,15 @@ pub fn clipped(text: impl Into<SharedString>, color: Hsla) -> Div {
                     let run = TextRun { color, ..style.to_run(s.len()) };
                     window.text_system().shape_line(s, size, &[run], None)
                 };
-                let mut line = shape(shown.clone(), window);
-                if line.width > b.size.width + px(0.5) {
+                let Some(last) = texts.last() else { return };
+                let fits = |l: &gpui::ShapedLine| l.width <= b.size.width + px(0.5);
+                let mut line = shape(last.clone(), window);
+                if let Some(l) = texts.iter().map(|s| shape(s.clone(), window)).find(fits) {
+                    line = l;
+                } else {
                     let room = (b.size.width - shape("…".into(), window).width).max(px(0.));
                     let cut = line.index_for_x(room).unwrap_or(0);
-                    line = shape(format!("{}…", shown[..cut].trim_end()).into(), window);
+                    line = shape(format!("{}…", last[..cut].trim_end()).into(), window);
                 }
                 let _ = line.paint(b.origin, height, window, cx);
             },
@@ -445,6 +465,12 @@ pub fn check(on: bool, size: f32, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_never_holds_a_newline() {
+        assert_eq!(single("sh -c while :\ndo sleep 1\ndone").as_ref(), "sh -c while : do sleep 1 done");
+        assert_eq!(single("cargo test").as_ref(), "cargo test");
+    }
 
     #[test]
     fn width_classes() {

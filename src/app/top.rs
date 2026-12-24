@@ -47,18 +47,18 @@ fn title(app: &AmApp, m: &Moment) -> String {
     }
 }
 
-/// The sentence after the heading.
-fn sentence(app: &AmApp, m: &Moment) -> String {
+/// The sentence after the heading, and shorter ones for when it does not fit.
+fn sentence(app: &AmApp, m: &Moment) -> Vec<gpui::SharedString> {
     if !m.live {
-        return format!("{} ago", format::span((m.now - m.t).max(0.0)));
+        return vec![format!("{} ago", format::span((m.now - m.t).max(0.0))).into()];
     }
     if app.paused {
-        return "Paused, the numbers stand still".into();
+        return vec!["Paused, the numbers stand still".into(), "Paused".into()];
     }
-    match &m.snap {
-        Some(s) => format!("{}, {}, {} up {}", format::day_date(m.t), format::clock(m.t, ClockFmt::Hm), s.machine.host, format::span(s.uptime)),
-        None => String::new(),
-    }
+    let Some(s) = &m.snap else { return Vec::new() };
+    let when = format!("{}, {}", format::day_date(m.t), format::clock(m.t, ClockFmt::Hm));
+    let up = format::span(s.uptime);
+    vec![format!("{when}, {} up {up}", s.machine.host).into(), format!("{when}, up {up}").into(), when.into()]
 }
 
 pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
@@ -116,7 +116,7 @@ pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             div().flex_none().whitespace_nowrap().text_size(px(26.)).line_height(px(32.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(title(app, m)),
         )
         .child(
-            div().flex_1().min_w_0().pt(px(6.)).child(kit::clipped(sentence(app, m), t.subtle).text_size(px(13.)).line_height(px(19.))),
+            div().flex_1().min_w_0().pt(px(6.)).child(kit::fitted(sentence(app, m), t.subtle).text_size(px(13.)).line_height(px(19.))),
         )
         .when(app.cursor.is_some(), |d| {
             d.child(kit::link("back-to-now", "Back to now", cx).on_click(cx.listener(|app, _, _, cx| {
