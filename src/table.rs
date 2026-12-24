@@ -128,6 +128,17 @@ fn base(r: &ProcRow, o: &Opts) -> bool {
     !(o.hide_kernel && r.kind == Kind::Kernel) && !(o.hide_threads && r.kind == Kind::Thread) && o.user.is_none_or(|u| r.uid == u)
 }
 
+/// How many rows the list would have for each user, and in all, whoever's it shows now; what
+/// has just ended is not counted.
+pub fn by_user(rows: &[ProcRow], o: &Opts, filter: &Filter) -> (usize, HashMap<u32, usize>) {
+    let all = Opts { user: None, ..o.clone() };
+    let mut by: HashMap<u32, usize> = HashMap::new();
+    for r in rows.iter().filter(|r| r.state != 'X' && base(r, &all) && filter.matches(r)) {
+        *by.entry(r.uid).or_default() += 1;
+    }
+    (by.values().sum(), by)
+}
+
 struct Tree<'a> {
     rows: &'a [ProcRow],
     kids: HashMap<u32, Vec<usize>>,
@@ -198,8 +209,9 @@ pub fn build(rows: &[ProcRow], o: &Opts, filter: &Filter, collapsed: &HashSet<u3
         if o.invert { c.reverse() } else { c }
     };
     let mut shown: Vec<usize> = (0..rows.len()).filter(|&i| base(&rows[i], o) && filter.matches(&rows[i])).collect();
-    // a search answers with a plain list of what it found
-    if !o.tree || !matches!(filter, Filter::All) {
+    // a search answers with a plain list of what it found; the tree of one user's processes
+    // would have holes
+    if !o.tree || o.user.is_some() || !matches!(filter, Filter::All) {
         shown.sort_by(|a, b| order(&rows[*a], &rows[*b]));
         return shown.into_iter().map(|ix| VisRow { ix, rail: String::new(), has_kids: false, inside: 0, sum: None }).collect();
     }
@@ -449,6 +461,28 @@ mod tests {
         let v = build(&rows, &o, &Filter::All, &HashSet::new());
         assert_eq!(v.len(), 1);
         assert_eq!(&*rows[v[0].ix].name, "sshd");
+        // a list, whatever the tree switch says
+        let o = Opts { user: Some(1000), ..Default::default() };
+        let v = build(&rows, &o, &Filter::All, &[812].into());
+        assert!(v.len() == 7 && v.iter().all(|x| x.rail.is_empty() && x.inside == 0));
+    }
+
+    #[test]
+    fn users_are_counted_as_they_are_listed() {
+        let mut rows = sample();
+        rows[1].uid = 0;
+        rows[2].uid = 0;
+        rows.push(ProcRow { state: 'X', ..r(5000, 1, "sleep", 0.0, Kind::Proc) });
+        for hide in [true, false] {
+            for q in ["", "s"] {
+                let (f, o) = (Filter::parse(q), Opts { hide_kernel: hide, hide_threads: hide, user: Some(0), ..Default::default() });
+                let (all, by) = by_user(&rows, &o, &f);
+                let lines = |user| build(&rows, &Opts { user, ..o.clone() }, &f, &HashSet::new()).iter().filter(|v| rows[v.ix].state != 'X').count();
+                assert_eq!(all, lines(None));
+                assert_eq!((by[&0], by[&1000]), (lines(Some(0)), lines(Some(1000))), "{hide} {q}");
+            }
+        }
+        assert_eq!(by_user(&rows, &Opts::default(), &Filter::All).1[&0], 1, "without the kernel threads it hides");
     }
 
     #[test]

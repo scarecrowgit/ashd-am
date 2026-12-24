@@ -521,16 +521,7 @@ impl AmApp {
             }
         }
 
-        let opts = table::Opts {
-            tree: self.s.display.tree,
-            sum: self.s.display.sum,
-            hide_kernel: self.s.display.hide_kernel,
-            hide_threads: self.s.display.hide_threads,
-            user: self.user,
-            sort: self.s.sort,
-            invert: self.s.invert,
-        };
-        let vis = table::build(&rows, &opts, &Filter::parse(&self.filter), &self.collapsed);
+        let vis = table::build(&rows, &self.list_opts(), &Filter::parse(&self.filter), &self.collapsed);
         if let Some(f) = self.follow {
             self.sel = Some(f);
         }
@@ -604,6 +595,19 @@ impl AmApp {
         let mut m = Moment { now, win, t, idx, live, frame, rows, have_rows, snap, vis, sel, unlisted, ended, series, new_keys, old_keys, power: power_now, avg_draw, pseries, pgap, gone: None };
         m.gone = self.find_gone(&m);
         m
+    }
+
+    fn list_opts(&self) -> table::Opts {
+        let d = &self.s.display;
+        table::Opts {
+            tree: d.tree,
+            sum: d.sum,
+            hide_kernel: d.hide_kernel,
+            hide_threads: d.hide_threads,
+            user: self.user,
+            sort: self.s.sort,
+            invert: self.s.invert,
+        }
     }
 
     /// A system battery exists (everything battery-related is hidden otherwise).
@@ -774,6 +778,8 @@ impl AmApp {
                 self.open_stop(m);
             }
             Action::Quit => cx.quit(),
+            // the switch would do nothing in sight
+            Action::ToggleTree if self.user.is_some() => self.toast("One user's processes are a list, the tree is back with everyone".into()),
             Action::ToggleTree => self.toggle_display("tree", cx),
             Action::ToggleThreads => {
                 self.toggle_display("hide_threads", cx);
@@ -906,6 +912,7 @@ impl AmApp {
                     let list = self.user_list(m);
                     self.user = list.get(self.mi).and_then(|u| u.0);
                     self.modal = None;
+                    self.show_chosen(m);
                 }
                 Some(Modal::Layout) => {
                     self.modal = None;
@@ -1052,18 +1059,20 @@ impl AmApp {
         cx.notify();
     }
 
-    /// (uid or None for all, label, count) for the user dropdown.
+    /// (uid or None for all, label, how many lines the list has then) for the user dropdown.
     pub fn user_list(&self, m: &Moment) -> Vec<(Option<u32>, String, usize)> {
-        let mut by: HashMap<u32, (String, usize)> = HashMap::new();
-        for r in m.rows.iter().filter(|r| r.kind != Kind::Thread && r.state != 'X') {
-            let e = by.entry(r.uid).or_insert_with(|| (r.user.to_string(), 0));
-            e.1 += 1;
+        let (all, mut by) = table::by_user(&m.rows, &self.list_opts(), &Filter::parse(&self.filter));
+        if let Some(u) = self.user {
+            by.entry(u).or_default();
         }
-        let mut v: Vec<(Option<u32>, String, usize)> = by.into_iter().map(|(u, (n, c))| (Some(u), n, c)).collect();
+        let mut v: Vec<_> = by.into_iter().map(|(u, n)| (Some(u), Self::user_name(m, u), n)).collect();
         v.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
-        let total = m.rows.iter().filter(|r| r.kind != Kind::Thread && r.state != 'X').count();
-        v.insert(0, (None, "Everyone".into(), total));
+        v.insert(0, (None, "Everyone".into(), all));
         v
+    }
+
+    pub fn user_name(m: &Moment, uid: u32) -> String {
+        m.rows.iter().find(|r| r.uid == uid).map(|r| r.user.to_string()).unwrap_or_else(|| uid.to_string())
     }
 
     // ── acting on processes ───────────────────────────────────────────────

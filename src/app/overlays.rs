@@ -15,7 +15,7 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
         ("F1", "Keys", Action::Help, false),
         ("F2", "Setup", Action::Setup, false),
         ("F3", "Find", Action::Find, false),
-        ("F5", if app.s.display.tree { "List" } else { "Tree" }, Action::ToggleTree, true),
+        ("F5", if app.s.display.tree && app.user.is_none() { "List" } else { "Tree" }, Action::ToggleTree, true),
         ("F6", "Order", Action::SortMenu, true),
         ("F7", "Nice −", Action::Nice(-1), true),
         ("F8", "Nice +", Action::Nice(1), true),

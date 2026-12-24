@@ -149,9 +149,18 @@ fn total(m: &Moment) -> u32 {
 }
 
 /// How many of them a search or a user leaves; what has just ended is still drawn, not counted.
+/// Nothing at a moment nobody recorded.
 fn left(m: &Moment) -> String {
+    if !counted(m) {
+        return String::new();
+    }
     let n = m.vis.iter().filter(|v| m.rows[v.ix].state != 'X').count();
     format!("{} of {}", format::group(n as u64), format::group(total(m) as u64))
+}
+
+/// Something is known about how many there were.
+fn counted(m: &Moment) -> bool {
+    m.have_rows && m.gone.is_none() && m.snap.is_some()
 }
 
 fn quiet(text: String, t: &Theme) -> Div {
@@ -184,6 +193,8 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
     let [_, threads, kernel, running] = m.frame.tasks;
     let count = if app.user.is_some() {
         left(m)
+    } else if !counted(m) {
+        String::new()
     } else {
         let mut s = format!("{} processes", format::group(total(m) as u64));
         if kernel > 0 {
@@ -197,7 +208,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
     let users = (roomy || open).then(|| {
         let name = match app.user {
             None => "Everyone".to_string(),
-            Some(u) => m.rows.iter().find(|r| r.uid == u).map(|r| r.user.to_string()).unwrap_or_else(|| u.to_string()),
+            Some(u) => AmApp::user_name(m, u),
         };
         div().relative().flex_none().child(kit::text_button("users", open, true, cx).child(name).on_click(act(Action::UserMenu))).when(open, |d| {
             let items = app
@@ -248,7 +259,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         .when(!app.tags.is_empty(), |d| {
             d.child(kit::text_button("tagged", false, true, cx).child(format!("{} tagged", app.tags.len())).on_click(act(Action::UntagAll)))
         })
-        .child(kit::text_button("tree", o.tree, false, cx).child("Tree").on_click(act(Action::ToggleTree)))
+        .child(kit::text_button("tree", o.tree && app.user.is_none(), false, cx).child("Tree").on_click(act(Action::ToggleTree)))
         .when(roomy, |d| {
             d.child(kit::text_button("threads", !o.hide_threads, false, cx).child("Threads").on_click(act(Action::ToggleThreads)))
                 .child(kit::text_button("kernel", !o.hide_kernel, false, cx).child("Kernel").on_click(act(Action::ToggleKernel)))
