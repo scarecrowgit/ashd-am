@@ -11,6 +11,8 @@ pub struct PidStat {
     pub state: char,
     pub ppid: u32,
     pub tty_nr: i32,
+    /// `PF_*` of the kernel.
+    pub flags: u32,
     pub utime: u64,
     pub stime: u64,
     pub priority: i64,
@@ -22,6 +24,14 @@ pub struct PidStat {
     pub processor: i32,
     pub policy: u32,
     pub blkio_ticks: u64,
+}
+
+impl PidStat {
+    /// A thread of the kernel (`PF_KTHREAD`), whoever is its parent: it never had a program or
+    /// a command line. Inside a pid namespace pid 2 is any process.
+    pub fn is_kernel(&self) -> bool {
+        self.flags & 0x0020_0000 != 0
+    }
 }
 
 /// `/proc/<pid>/stat`. The comm may contain spaces and parentheses, so split at the last `)`.
@@ -44,6 +54,7 @@ pub fn parse_pid_stat(s: &str) -> Option<PidStat> {
         state: f(3).chars().next().unwrap_or('?'),
         ppid: num(4) as u32,
         tty_nr: inum(7) as i32,
+        flags: num(9) as u32,
         utime: num(14),
         stime: num(15),
         priority: inum(18),
@@ -584,6 +595,18 @@ mod tests {
         assert_eq!(p.processor, 5);
         assert_eq!(p.blkio_ticks, 12);
         assert!(parse_pid_stat("garbage").is_none());
+        assert!(!p.is_kernel());
+    }
+
+    #[test]
+    fn kernel_threads_by_their_flag() {
+        let kernel = |s: &str| parse_pid_stat(s).unwrap().is_kernel();
+        // Linux 6.18: kthreadd, a worker of it
+        assert!(kernel("2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 1 0 0 20 0 1 0 2 0 0"));
+        assert!(kernel("14 (ksoftirqd/0) S 2 0 0 0 -1 69238848 0 0 0 0 0 1 0 0 20 0 1 0 2 0 0"));
+        // pid 2 of a pid namespace, and its child
+        assert!(!kernel("2 (ashd-am) S 1 2 2 0 -1 4194304 0 0 0 0 0 1 0 0 20 0 1 0 2 0 0"));
+        assert!(!kernel("90 (strace) S 2 2 2 0 -1 4194304 0 0 0 0 0 1 0 0 20 0 1 0 2 0 0"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub enum Kind {
     Proc,
     /// A userland thread (live only, never in history).
     Thread,
-    /// A kernel thread (child of kthreadd).
+    /// A kernel thread (`PidStat::is_kernel`).
     Kernel,
 }
 

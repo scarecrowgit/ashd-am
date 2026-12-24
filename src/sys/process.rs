@@ -109,7 +109,7 @@ impl ProcReader {
         let stat = fs::read_to_string(format!("{base}/stat")).ok()?;
         let st: PidStat = procfs::parse_pid_stat(&stat)?;
         let uid = fs::metadata(base).map(|m| m.uid()).unwrap_or(0);
-        let kernel = thread_of.is_none() && (pid == 2 || st.ppid == 2);
+        let kernel = thread_of.is_none() && st.is_kernel();
         let kind = if thread_of.is_some() {
             Kind::Thread
         } else if kernel {
