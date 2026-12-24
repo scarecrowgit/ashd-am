@@ -46,20 +46,75 @@ pub fn machine() -> Machine {
         phys_cores: if phys == 0 { ncpu } else { phys },
         ncpu,
         ccd0,
-        gpu: find_gpu().map(|g| GpuInfo { name: g.name.clone(), driver: g.driver.clone() }),
+        dies: dies(&env_path("ASHD_AM_CPU_ROOT", "/sys/devices/system/cpu"), ncpu),
+        gpu: find_gpu().map(|g| g.info()),
     }
+}
+
+/// The CPUs that share an L3 cache, in the order of their first CPU. Those the kernel says
+/// nothing about go to the first die.
+fn dies(root: &Path, ncpu: usize) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut lost = Vec::new();
+    for c in 0..ncpu {
+        if out.iter().any(|d| d.contains(&c)) {
+            continue;
+        }
+        let list = read(root.join(format!("cpu{c}/cache/index3/shared_cpu_list"))).map(|s| format::parse_cpu_list(&s)).unwrap_or_default();
+        let die: Vec<usize> = list.into_iter().filter(|x| *x < ncpu && !out.iter().any(|d| d.contains(x))).collect();
+        if die.contains(&c) { out.push(die) } else { lost.push(c) }
+    }
+    match out.first_mut() {
+        Some(d) => {
+            d.extend(lost);
+            d.sort_unstable();
+        }
+        None => out.push(lost),
+    }
+    out
+}
+
+/// A block device → the whole disk under it: `nvme0n1p2` → `nvme0n1`, `dm-0` → its first slave's.
+pub fn whole_disk(name: &str) -> String {
+    let mut name = name.to_string();
+    for _ in 0..4 {
+        let dir = PathBuf::from(format!("/sys/class/block/{name}"));
+        if dir.join("partition").exists() {
+            let up = fs::canonicalize(&dir).ok().and_then(|p| p.parent()?.file_name().map(|n| n.to_string_lossy().into_owned()));
+            return up.unwrap_or(name);
+        }
+        let mut slaves: Vec<String> = fs::read_dir(dir.join("slaves")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        slaves.sort();
+        match slaves.into_iter().next() {
+            Some(s) => name = s,
+            None => break,
+        }
+    }
+    name
+}
+
+/// Temperature of a whole disk, °C (nvme, or a SATA disk with the drivetemp module).
+pub fn disk_temp(name: &str) -> Option<f32> {
+    let dev = PathBuf::from(format!("/sys/class/block/{name}/device"));
+    let hwmon = |d: &Path| fs::read_dir(d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().strip_prefix("hwmon").is_some_and(|n| !n.is_empty())).map(|e| e.path());
+    let h = hwmon(&dev.join("hwmon")).or_else(|| hwmon(&dev))?;
+    read_num(h.join("temp1_input")).map(|m| (m / 1000.0) as f32)
 }
 
 /// CPU package temperature (k10temp Tctl, coretemp package, or the first zone).
 pub struct Sensors {
     cpu_temp: Option<PathBuf>,
+    /// k10temp's `Tccd1`, `Tccd2`, …
+    die_temps: Vec<PathBuf>,
     freq_files: Vec<PathBuf>,
 }
 
 impl Sensors {
     pub fn find() -> Sensors {
         let mut cpu_temp = None;
-        if let Ok(dir) = fs::read_dir("/sys/class/hwmon") {
+        let hwmon = env_path("ASHD_AM_HWMON_ROOT", "/sys/class/hwmon");
+        let die_temps = die_sensors(&hwmon);
+        if let Ok(dir) = fs::read_dir(&hwmon) {
             let mut hw: Vec<PathBuf> = dir.flatten().map(|e| e.path()).collect();
             hw.sort();
             'outer: for h in hw {
@@ -96,7 +151,16 @@ impl Sensors {
             }
             freq_files.push(p);
         }
-        Sensors { cpu_temp, freq_files }
+        Sensors { cpu_temp, die_temps, freq_files }
+    }
+
+    /// °C per die, only when there are as many sensors as `dies` (and more than one).
+    pub fn die_temps(&self, dies: usize) -> Vec<f32> {
+        if dies < 2 || self.die_temps.len() != dies {
+            return Vec::new();
+        }
+        let v: Vec<f32> = self.die_temps.iter().filter_map(read_num).map(|m| (m / 1000.0) as f32).collect();
+        if v.len() == dies { v } else { Vec::new() }
     }
 
     pub fn cpu_temp(&self) -> Option<f32> {
@@ -108,6 +172,19 @@ impl Sensors {
         let v: Vec<f64> = self.freq_files.iter().filter_map(read_num).collect();
         if v.is_empty() { None } else { Some((v.iter().sum::<f64>() / v.len() as f64 / 1e6) as f32) }
     }
+}
+
+fn die_sensors(hwmon: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<(u32, PathBuf)> = Vec::new();
+    for h in fs::read_dir(hwmon).into_iter().flatten().flatten().map(|e| e.path()) {
+        for i in 1..24 {
+            if let Some(n) = read(h.join(format!("temp{i}_label"))).and_then(|l| l.trim().strip_prefix("Tccd")?.parse().ok()) {
+                v.push((n, h.join(format!("temp{i}_input"))));
+            }
+        }
+    }
+    v.sort();
+    v.into_iter().map(|x| x.1).collect()
 }
 
 /// statvfs → (used, size) bytes.
@@ -178,12 +255,48 @@ pub fn interfaces() -> Vec<IfaceInfo> {
         .into_iter()
         .map(|name| {
             let (v4, v6) = addrs.get(&name).cloned().unwrap_or_default();
-            IfaceInfo { addr: v4.or(v6).unwrap_or_else(|| "no address".into()), link: link_of(&name), name }
+            let addr = v4.or(v6);
+            let state = read(format!("/sys/class/net/{name}/operstate")).unwrap_or_default();
+            let up = addr.is_some() || !matches!(state.trim(), "down" | "notpresent" | "lowerlayerdown" | "dormant");
+            IfaceInfo { addr: addr.unwrap_or_else(|| "no address".into()), link: link_of(&name), name, up }
         })
         .collect();
     // physical first, loopback last
     out.sort_by_key(|i| (i.name == "lo", !Path::new(&format!("/sys/class/net/{}/device", i.name)).exists(), i.name.clone()));
     out
+}
+
+/// `480 Mb/s`, `1 Gb/s`, `2.5 Gb/s`.
+fn link_speed(mbit: f64) -> String {
+    if mbit < 1000.0 { format!("{mbit:.0} Mb/s") } else { format!("{} Gb/s", (mbit / 100.0).round() / 10.0) }
+}
+
+/// The rate a Wi-Fi interface sends at now, Mb/s (the SIOCGIWRATE of the wireless extensions).
+fn wireless_rate(name: &str) -> Option<f64> {
+    const SIOCGIWRATE: libc::c_ulong = 0x8B21;
+    #[repr(C)]
+    struct IwReq {
+        name: [u8; 16],
+        value: i32,
+        fixed: u8,
+        disabled: u8,
+        flags: u16,
+        rest: [u8; 8],
+    }
+    let mut r = IwReq { name: [0; 16], value: 0, fixed: 0, disabled: 0, flags: 0, rest: [0; 8] };
+    let n = name.len().min(15);
+    r.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+    // SAFETY: `r` has the size and layout of struct iwreq; the socket is ours and closed here.
+    let ok = unsafe {
+        let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        if s < 0 {
+            return None;
+        }
+        let ok = libc::ioctl(s, SIOCGIWRATE as _, &mut r as *mut IwReq) == 0;
+        libc::close(s);
+        ok
+    };
+    (ok && r.value > 0).then(|| r.value as f64 / 1e6)
 }
 
 fn link_of(name: &str) -> String {
@@ -192,10 +305,10 @@ fn link_of(name: &str) -> String {
     }
     let base = format!("/sys/class/net/{name}");
     if Path::new(&format!("{base}/wireless")).exists() || Path::new(&format!("{base}/phy80211")).exists() {
-        return "wireless".into();
+        return wireless_rate(name).map(link_speed).unwrap_or_else(|| "wireless".into());
     }
     if let Some(sp) = read_num(format!("{base}/speed")).filter(|s| *s > 0.0) {
-        return format!("{} Mb/s", sp as i64);
+        return link_speed(sp);
     }
     let kind = read(format!("{base}/uevent")).and_then(|s| s.lines().find_map(|l| l.strip_prefix("DEVTYPE=").map(str::to_string))).unwrap_or_default();
     if !kind.is_empty() {
@@ -210,9 +323,11 @@ fn link_of(name: &str) -> String {
     }
 }
 
-/// An amdgpu (or any DRM card exposing gpu_busy_percent).
+/// An amdgpu (or any DRM card exposing gpu_busy_percent), else an integrated Intel GPU, whose
+/// load the sampler adds up from the DRM fdinfo of the user's own processes.
 #[derive(Clone, Debug)]
 pub struct Gpu {
+    pub integrated: bool,
     pub dev: PathBuf,
     pub hwmon: Option<PathBuf>,
     pub name: String,
@@ -220,7 +335,7 @@ pub struct Gpu {
 }
 
 pub fn find_gpu() -> Option<Gpu> {
-    let mut cards: Vec<PathBuf> = fs::read_dir("/sys/class/drm")
+    let mut all: Vec<PathBuf> = fs::read_dir("/sys/class/drm")
         .ok()?
         .flatten()
         .filter(|e| {
@@ -229,10 +344,12 @@ pub fn find_gpu() -> Option<Gpu> {
             n.starts_with("card") && n[4..].chars().all(|c| c.is_ascii_digit())
         })
         .map(|e| e.path().join("device"))
-        .filter(|d| d.join("gpu_busy_percent").exists())
         .collect();
-    cards.sort();
-    let dev = cards.into_iter().next()?;
+    all.sort();
+    let i915 = |d: &&PathBuf| fs::read_link(d.join("driver")).is_ok_and(|l| l.ends_with("i915"));
+    let busy = all.iter().find(|d| d.join("gpu_busy_percent").exists());
+    let integrated = busy.is_none();
+    let dev = busy.or_else(|| all.iter().find(i915))?.clone();
     let hwmon = fs::read_dir(dev.join("hwmon")).ok().and_then(|d| d.flatten().map(|e| e.path()).next());
     let driver = fs::read_link(dev.join("driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "drm".into());
     let name = read(dev.join("product_name"))
@@ -246,7 +363,9 @@ pub fn find_gpu() -> Option<Gpu> {
             pci_name(v, d, sub.trim().trim_start_matches("0x"))
         })
         .unwrap_or_else(|| format!("GPU {}", read(dev.join("device")).unwrap_or_default().trim()));
-    Some(Gpu { dev, hwmon, name, driver })
+    // "Iris Xe Graphics": the part is called that already
+    let name = if integrated { name.trim_end_matches(" Graphics").to_string() } else { name };
+    Some(Gpu { integrated, dev, hwmon, name, driver })
 }
 
 fn pci_ids_paths() -> Vec<PathBuf> {
@@ -297,13 +416,38 @@ pub fn pci_lookup(text: &str, vendor: &str, device: &str) -> Option<String> {
 }
 
 impl Gpu {
+    /// The card's own directory (`/sys/class/drm/cardN`), from the path as it was found.
+    fn card(&self) -> &Path {
+        self.dev.parent().unwrap_or(&self.dev)
+    }
+
+    pub fn info(&self) -> GpuInfo {
+        let clock_max = if self.integrated {
+            read_num(self.card().join("gt_max_freq_mhz")).unwrap_or(0.0) as f32
+        } else {
+            read(self.dev.join("pp_dpm_sclk")).and_then(|s| procfs::parse_dpm_max(&s)).unwrap_or(0) as f32
+        };
+        let fan = self.hwmon.as_ref().filter(|h| h.join("fan1_input").exists());
+        GpuInfo {
+            name: self.name.clone(),
+            driver: self.driver.clone(),
+            integrated: self.integrated,
+            clock_max,
+            fan_max: fan.map(|h| read_num(h.join("fan1_max")).unwrap_or(0.0) as f32),
+        }
+    }
+
     pub fn read(&self) -> GpuPoint {
         let d = &self.dev;
+        if self.integrated {
+            return GpuPoint { sclk: read_num(self.card().join("gt_act_freq_mhz")).unwrap_or(0.0) as f32, ..Default::default() };
+        }
         let gib = |v: Option<f64>| v.map(|b| (b / 1_073_741_824.0) as f32).unwrap_or(0.0);
         let mut g = GpuPoint {
             util: read_num(d.join("gpu_busy_percent")).unwrap_or(0.0) as f32,
             vram_used: gib(read_num(d.join("mem_info_vram_used"))),
             vram_total: gib(read_num(d.join("mem_info_vram_total"))),
+            video: fs::read(d.join("gpu_metrics")).ok().and_then(|b| procfs::parse_gpu_metrics_video(&b)),
             ..Default::default()
         };
         if let Some(h) = &self.hwmon {
@@ -424,6 +568,35 @@ mod tests {
         assert_eq!(pci_lookup(text, "1002", "747E").as_deref(), Some("RX 7700 XT"));
         assert_eq!(pci_lookup(text, "10de", "73ef").as_deref(), Some("Other"));
         assert_eq!(pci_lookup(text, "1002", "ffff"), None);
+    }
+
+    #[test]
+    fn dies_and_their_sensors() {
+        let dir = std::env::temp_dir().join(format!("ashd-am-dies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for c in 0..8usize {
+            let d = dir.join(format!("cpu{c}/cache/index3"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("shared_cpu_list"), if c % 4 < 2 { "0-1,4-5\n" } else { "2-3,6-7\n" }).unwrap();
+        }
+        assert_eq!(dies(&dir, 8), [vec![0, 1, 4, 5], vec![2, 3, 6, 7]]);
+        assert_eq!(dies(&dir, 9), [vec![0, 1, 4, 5, 8], vec![2, 3, 6, 7]], "one it knows nothing about");
+        assert_eq!(dies(&dir.join("none"), 3), [vec![0, 1, 2]]);
+        let h = dir.join("hwmon/hwmon3");
+        fs::create_dir_all(&h).unwrap();
+        for (i, l, v) in [(1, "Tctl", 48000), (3, "Tccd1", 46000), (4, "Tccd2", 44500)] {
+            fs::write(h.join(format!("temp{i}_label")), l).unwrap();
+            fs::write(h.join(format!("temp{i}_input")), v.to_string()).unwrap();
+        }
+        let s = Sensors { cpu_temp: None, die_temps: die_sensors(&dir.join("hwmon")), freq_files: Vec::new() };
+        assert_eq!(s.die_temps(2), [46.0, 44.5]);
+        assert!(s.die_temps(1).is_empty() && s.die_temps(3).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_speeds() {
+        assert_eq!((link_speed(58.5), link_speed(1000.0), link_speed(2500.0)), ("58 Mb/s".into(), "1 Gb/s".into(), "2.5 Gb/s".into()));
     }
 
     #[test]

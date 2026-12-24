@@ -257,6 +257,25 @@ pub fn parse_diskstats(s: &str) -> Vec<(String, u64, u64)> {
     out
 }
 
+/// Cumulative load of a block device: requests done, ms they took together, ms it was busy.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiskTicks {
+    pub ios: u64,
+    pub wait_ms: u64,
+    pub busy_ms: u64,
+}
+
+/// /proc/diskstats → (device, [`DiskTicks`]).
+pub fn parse_disk_ticks(s: &str) -> Vec<(String, DiskTicks)> {
+    s.lines()
+        .filter_map(|line| {
+            let v: Vec<&str> = line.split_whitespace().collect();
+            let n = |i: usize| v.get(i).and_then(|x| x.parse::<u64>().ok());
+            Some((v.get(2)?.to_string(), DiskTicks { ios: n(3)? + n(7)?, wait_ms: n(6)? + n(10)?, busy_ms: n(12)? }))
+        })
+        .collect()
+}
+
 /// Whole physical disks only, so the total does not count a partition and its disk twice.
 pub fn is_whole_disk(name: &str) -> bool {
     if name.starts_with("nvme") || name.starts_with("mmcblk") {
@@ -290,7 +309,8 @@ pub fn parse_mounts(s: &str) -> Vec<Mount> {
             continue;
         }
         match by_dev.iter_mut().find(|m| m.dev == dev) {
-            Some(m) if dir.len() < m.dir.len() => m.dir = dir,
+            // a bind mount on /tmp says nothing about the disk
+            Some(m) if (dir.starts_with("/tmp"), dir.len()) < (m.dir.starts_with("/tmp"), m.dir.len()) => m.dir = dir,
             Some(_) => {}
             None => by_dev.push(Mount { dev, dir, fstype: fs }),
         }
@@ -409,6 +429,11 @@ pub fn parse_dpm_current(s: &str) -> Option<u32> {
     v.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()
 }
 
+/// `pp_dpm_sclk`: the highest level → MHz.
+pub fn parse_dpm_max(s: &str) -> Option<u32> {
+    s.lines().filter_map(|l| l.split_whitespace().nth(1)?.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).max()
+}
+
 /// `/proc/<pid>/fdinfo/<n>` of a DRM fd → (client id, gfx engine busy ns).
 pub fn parse_drm_fdinfo(s: &str) -> Option<(u64, u64)> {
     let mut id = None;
@@ -428,6 +453,36 @@ pub fn parse_drm_fdinfo(s: &str) -> Option<(u64, u64)> {
         }
     }
     if any { Some((id.unwrap_or(0), busy)) } else { None }
+}
+
+/// Busy ns of the engines of an integrated Intel GPU, for one client: 3D, video, copy.
+pub fn parse_i915_engines(s: &str) -> Option<(u64, [u64; 3])> {
+    let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok());
+    if !s.lines().any(|l| l.strip_prefix("drm-driver:").is_some_and(|d| d.trim() == "i915")) {
+        return None;
+    }
+    let video = get("drm-engine-video:").unwrap_or(0) / get("drm-engine-capacity-video:").unwrap_or(1).max(1);
+    Some((get("drm-client-id:")?, [get("drm-engine-render:")?, video, get("drm-engine-copy:").unwrap_or(0)]))
+}
+
+/// amdgpu's `gpu_metrics` → video engine busy %, for the table layouts that carry it.
+pub fn parse_gpu_metrics_video(b: &[u8]) -> Option<f32> {
+    // struct metrics_table_header { u16 size; u8 format; u8 content; }
+    let at = match (*b.get(2)?, *b.get(3)?) {
+        (1, 0) => 32,
+        (1, 1..=3) => 20,
+        (2, 0) => 42,
+        (2, 1..=4) => 30,
+        (3, 0) => 44,
+        _ => return None,
+    };
+    let v = u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]);
+    match v {
+        u16::MAX => None,
+        // some APUs count in hundredths
+        101.. => Some((v as f32 / 100.0).min(100.0)),
+        _ => Some(v as f32),
+    }
 }
 
 /// /proc/<pid>/fdinfo/<n> "flags:" (octal) → lsof mode letter r / w / u.
@@ -715,5 +770,32 @@ mod tests {
         assert_eq!(parse_dpms("On\n"), Some(true));
         assert_eq!(parse_dpms("Off\n"), Some(false));
         assert_eq!(parse_dpms(""), None);
+    }
+
+    #[test]
+    fn disk_ticks() {
+        let t = parse_disk_ticks(" 259 0 nvme0n1 100 5 19678 400 50 9 961 330 0 1100 3441\n 8 0 short 1 2\n");
+        assert_eq!(t, [("nvme0n1".to_string(), DiskTicks { ios: 150, wait_ms: 730, busy_ms: 1100 })]);
+    }
+
+    #[test]
+    fn tmp_does_not_name_a_disk() {
+        let m = parse_mounts("/dev/a1 /mnt/storage ext4 rw 0 0\n/dev/a1 /home/me ext4 rw 0 0\n/dev/a1 /tmp ext4 rw 0 0\n");
+        assert_eq!((m.len(), m[0].dir.as_str()), (1, "/home/me"));
+    }
+
+    #[test]
+    fn gpu_engines() {
+        let i915 = "drm-driver:\ti915\ndrm-client-id:\t10\ndrm-engine-render:\t4235 ns\ndrm-engine-copy:\t7 ns\ndrm-engine-video:\t100 ns\ndrm-engine-capacity-video:\t2\ndrm-engine-video-enhance:\t0 ns\n";
+        assert_eq!(parse_i915_engines(i915), Some((10, [4235, 50, 7])));
+        assert_eq!(parse_i915_engines("drm-driver:\tamdgpu\ndrm-client-id:\t1\ndrm-engine-gfx:\t5 ns\n"), None);
+        let mut b = vec![0u8; 120];
+        (b[2], b[3], b[20]) = (1, 3, 9);
+        assert_eq!(parse_gpu_metrics_video(&b), Some(9.0));
+        (b[20], b[21]) = (0xff, 0xff);
+        assert_eq!(parse_gpu_metrics_video(&b), None);
+        assert_eq!(parse_gpu_metrics_video(&b[..3]), None);
+        b[3] = 8;
+        assert_eq!(parse_gpu_metrics_video(&b), None, "a layout it does not know");
     }
 }

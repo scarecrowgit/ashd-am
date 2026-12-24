@@ -198,20 +198,22 @@ pub struct Boxes {
     pub hist: bool,
     /// The battery meter and charts (only on a machine with a battery).
     pub bat: bool,
+    /// loads: the disks, a part of their own.
+    pub disk: bool,
 }
 
 impl Default for Boxes {
     fn default() -> Self {
-        Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }
+        Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true, disk: true }
     }
 }
 
 /// The named layouts: which parts are on.
 pub const LAYOUTS: [(&str, Boxes); 4] = [
-    ("All", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true }),
-    ("Processor and memory", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false, bat: false }),
-    ("History and processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true, bat: true }),
-    ("Only processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false }),
+    ("All", Boxes { cpu: true, mem: true, net: true, gpu: true, hist: true, bat: true, disk: true }),
+    ("Processor and memory", Boxes { cpu: true, mem: true, net: false, gpu: false, hist: false, bat: false, disk: false }),
+    ("History and processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: true, bat: true, disk: false }),
+    ("Only processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false, disk: false }),
 ];
 
 /// How tall the rows of the process list are.
@@ -266,7 +268,7 @@ impl Default for Settings {
             range: RangeKind::H1,
             display: Display::default(),
             boxes: Boxes::default(),
-            cpu_style: CpuStyle::Bar,
+            cpu_style: CpuStyle::Graph,
             density: Density::Normal,
             screens: default_screens(),
             screen: 0,
@@ -292,6 +294,10 @@ impl Settings {
     pub fn fix(&mut self) {
         if self.version < 1 {
             migrate_screens(&mut self.screens);
+            // loads: bars were only what it started with
+            if self.cpu_style == CpuStyle::Bar {
+                self.cpu_style = CpuStyle::Graph;
+            }
         }
         self.version = VERSION;
         if self.screens.is_empty() {
@@ -348,7 +354,7 @@ mod tests {
         assert_eq!(bad.screen, 1);
         // settings saved before the battery box existed: it is on
         let old: Settings = serde_json::from_str(r#"{"boxes": {"cpu": true, "mem": false, "net": true, "gpu": true, "hist": true}}"#).unwrap();
-        assert!(old.boxes.bat && !old.boxes.mem);
+        assert!(old.boxes.bat && old.boxes.disk && !old.boxes.mem);
     }
 
     #[test]
@@ -384,6 +390,8 @@ mod tests {
         assert_eq!(s.layout(), None);
         s.boxes = LAYOUTS[3].1;
         assert_eq!(s.layout(), Some(3));
+        s.boxes.disk = true;
+        assert_eq!(s.layout(), None);
     }
 
     #[test]

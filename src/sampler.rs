@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::history::{COARSE_STEP, FINE_STEP, History};
-use crate::model::{BatteryInfo, DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, PowerFrame, ProcRow, Rapl, Snapshot, SysFrame};
+use crate::model::{BatteryInfo, DiskPoint, DiskUse, Event, EventKind, IfaceInfo, Key, Kind, Machine, NetPoint, PowerFrame, ProcRow, Rapl, Snapshot, SysFrame};
 use crate::store::{self, PowerStore, Store};
 use crate::sys::inspect;
 use crate::sys::process::{ProcReader, RawProc};
@@ -47,6 +47,10 @@ struct Counters {
     disks: HashMap<String, (u64, u64)>,
     net: HashMap<String, (u64, u64)>,
     procs: HashMap<(u32, u64), PCount>,
+    // loads
+    disk_ticks: HashMap<String, procfs::DiskTicks>,
+    /// Client → busy ns of an integrated GPU's engines (3D, video, copy).
+    engines: HashMap<u64, [u64; 3]>,
 }
 
 /// Point-in-time values of one sample.
@@ -57,6 +61,8 @@ struct Gauges {
     gpu: Option<crate::model::GpuPoint>,
     ctemp: Option<f32>,
     freq: Option<f32>,
+    /// loads
+    dtemp: Vec<f32>,
 }
 
 /// GPU time per process from DRM fdinfo (own processes; others' fdinfo is not readable).
@@ -87,11 +93,16 @@ impl GpuProcs {
         self.scanned = Some(Instant::now());
     }
 
-    fn busy_ns(&self, pid: u32) -> u64 {
+    /// Its busy time; the engines of its clients go into `engines`.
+    fn busy_ns(&self, pid: u32, engines: &mut HashMap<u64, [u64; 3]>) -> u64 {
         let Some(fds) = self.holders.get(&pid) else { return 0 };
         let mut by_client: HashMap<u64, u64> = HashMap::new();
         for fd in fds {
-            if let Some((id, ns)) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok().and_then(|s| procfs::parse_drm_fdinfo(&s)) {
+            let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else { continue };
+            if let Some((id, e)) = procfs::parse_i915_engines(&text) {
+                engines.insert(id, e);
+            }
+            if let Some((id, ns)) = procfs::parse_drm_fdinfo(&text) {
                 let e = by_client.entry(id).or_insert(0);
                 *e = (*e).max(ns);
             }
@@ -116,6 +127,10 @@ pub struct Sampler {
     ifaces_at: Instant,
     mounts: Vec<procfs::Mount>,
     mounts_at: Instant,
+    /// loads: the disk `/` is on, and the last temperature read of a disk (every 10 s at most,
+    /// reading one can wake it).
+    root_disk: String,
+    disk_temp: HashMap<String, (Instant, Option<f32>)>,
     keys: HashMap<(u32, u64), Key>,
     next_key: Key,
     prev: Option<Counters>,
@@ -198,6 +213,8 @@ impl Sampler {
             ifaces_at: long_ago,
             mounts: Vec::new(),
             mounts_at: long_ago,
+            root_disk: String::new(),
+            disk_temp: HashMap::new(),
             keys: HashMap::new(),
             next_key: 1,
             prev: None,
@@ -245,14 +262,17 @@ impl Sampler {
 
         // ── counters ──
         let (cpu, cores) = procfs::parse_proc_stat(&read("/proc/stat"));
-        let disks: HashMap<String, (u64, u64)> = procfs::parse_diskstats(&read("/proc/diskstats")).into_iter().map(|(n, r, w)| (n, (r, w))).collect();
+        let diskstats = read("/proc/diskstats");
+        let disks: HashMap<String, (u64, u64)> = procfs::parse_diskstats(&diskstats).into_iter().map(|(n, r, w)| (n, (r, w))).collect();
+        let disk_ticks = procfs::parse_disk_ticks(&diskstats).into_iter().filter(|(n, _)| procfs::is_whole_disk(n)).collect();
+        let mut engines = HashMap::new();
         let net: HashMap<String, (u64, u64)> = procfs::parse_net_dev(&read("/proc/net/dev")).into_iter().map(|(n, r, w)| (n, (r, w))).collect();
         let mut procs = HashMap::with_capacity(raws.len());
         for p in &raws {
-            let gpu_ns = if p.kind == Kind::Proc { self.gpu_procs.busy_ns(p.pid) } else { 0 };
+            let gpu_ns = if p.kind == Kind::Proc { self.gpu_procs.busy_ns(p.pid, &mut engines) } else { 0 };
             procs.insert((p.pid, p.starttime), PCount { ticks: p.ticks, rd: p.rd, wr: p.wr, blkio: p.blkio, gpu_ns });
         }
-        let cur = Counters { t, cpu, cores, disks, net, procs };
+        let cur = Counters { t, cpu, cores, disks, net, procs, disk_ticks, engines };
 
         // ── gauges ──
         let (load, _, _) = procfs::parse_loadavg(&read("/proc/loadavg"));
@@ -262,6 +282,7 @@ impl Sampler {
             gpu: self.gpu.as_ref().map(|g| g.read()),
             ctemp: self.sensors.cpu_temp(),
             freq: self.sensors.cpu_freq(),
+            dtemp: self.sensors.die_temps(self.machine.dies.len()),
         };
 
         // ── keys ──
@@ -282,18 +303,21 @@ impl Sampler {
         if self.mounts_at.elapsed() > Duration::from_secs(10) {
             self.mounts = procfs::parse_mounts(&read("/proc/self/mounts"));
             self.mounts_at = Instant::now();
+            self.root_disk = self.mounts.iter().find(|m| m.dir == "/").map(|m| system::whole_disk(&system::dev_name(&m.dev))).unwrap_or_default();
         }
 
         let prev = self.prev.take();
         let live_rows = self.rows(&raws, prev.as_ref(), &cur, true);
-        let (frame, splits) = self.frame(prev.as_ref(), &cur, &g, &live_rows);
+        let (mut frame, splits) = self.frame(prev.as_ref(), &cur, &g, &live_rows);
+        frame.disk = self.disk_point(prev.as_ref(), &cur);
         let disks = self.disk_use(prev.as_ref(), &cur);
         let uptime = clock(libc::CLOCK_BOOTTIME);
 
         let fine = if self.fine_prev.as_ref().is_none_or(|p| t - p.t >= FINE_STEP - 0.25) {
             let prev = self.fine_prev.take();
             let rows = self.rows(&raws, prev.as_ref(), &cur, false);
-            let (f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            let (mut f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            f.disk = self.disk_point(prev.as_ref(), &cur);
             self.fine_prev = Some(cur.clone());
             prev.map(|_| (f, rows))
         } else {
@@ -302,7 +326,8 @@ impl Sampler {
         let coarse = if self.coarse_prev.as_ref().is_none_or(|p| t - p.t >= COARSE_STEP - 0.25) {
             let prev = self.coarse_prev.take();
             let rows = self.rows(&raws, prev.as_ref(), &cur, false);
-            let (f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            let (mut f, _) = self.frame(prev.as_ref(), &cur, &g, &rows);
+            f.disk = self.disk_point(prev.as_ref(), &cur);
             self.coarse_prev = Some(cur.clone());
             prev.map(|_| (f, rows))
         } else {
@@ -458,12 +483,67 @@ impl Sampler {
             dr: (dr / dt / 1_048_576.0) as f32,
             dw: (dw / dt / 1_048_576.0) as f32,
             net,
-            gpu: g.gpu.clone(),
+            gpu: self.gpu_point(prev, cur, g),
             ctemp: g.ctemp,
             freq: g.freq,
             tasks,
+            dtemp: g.dtemp.clone(),
+            disk: None,
         };
         (f, splits)
+    }
+
+    /// loads: the GPU's readings; an integrated one has its load only as engine times.
+    fn gpu_point(&self, prev: Option<&Counters>, cur: &Counters, g: &Gauges) -> Option<crate::model::GpuPoint> {
+        let mut p = g.gpu.clone()?;
+        if self.machine.gpu.as_ref().is_some_and(|i| i.integrated) {
+            let mut busy = [0u64; 3];
+            if let Some(prev) = prev {
+                for (id, e) in &cur.engines {
+                    if let Some(was) = prev.engines.get(id) {
+                        for k in 0..3 {
+                            busy[k] += e[k].saturating_sub(was[k]);
+                        }
+                    }
+                }
+            }
+            let dt = prev.map(|p| (cur.t - p.t).max(1e-3)).unwrap_or(1.0);
+            let [render, video, copy] = busy.map(|ns| (ns as f64 / 1e7 / dt).min(100.0) as f32);
+            (p.util, p.video, p.copy) = (render, Some(video), Some(copy));
+        }
+        Some(p)
+    }
+
+    /// loads: the disk under `/`, or another one that is clearly busier.
+    fn disk_point(&mut self, prev: Option<&Counters>, cur: &Counters) -> Option<DiskPoint> {
+        let prev = prev?;
+        let ms = ((cur.t - prev.t) * 1000.0).max(1.0);
+        let load = |name: &str| {
+            let (a, b) = (prev.disk_ticks.get(name)?, cur.disk_ticks.get(name)?);
+            let ios = b.ios.saturating_sub(a.ios);
+            let wait = (ios > 0).then(|| (b.wait_ms.saturating_sub(a.wait_ms) as f64 / ios as f64) as f32);
+            Some((((b.busy_ms.saturating_sub(a.busy_ms)) as f64 / ms * 100.0).min(100.0) as f32, wait))
+        };
+        let mut best = load(&self.root_disk).map(|(b, w)| (self.root_disk.clone(), b, w));
+        let mut names: Vec<&String> = cur.disk_ticks.keys().collect();
+        names.sort();
+        for n in names {
+            if let Some((b, w)) = load(n)
+                && best.as_ref().is_none_or(|x| b > x.1 + 5.0)
+            {
+                best = Some((n.clone(), b, w));
+            }
+        }
+        let (name, busy, wait) = best?;
+        let temp = match self.disk_temp.get(&name) {
+            Some((at, t)) if at.elapsed() < Duration::from_secs(10) => *t,
+            _ => {
+                let t = system::disk_temp(&name);
+                self.disk_temp.insert(name.clone(), (Instant::now(), t));
+                t
+            }
+        };
+        Some(DiskPoint { name, busy, wait, temp })
     }
 
     fn disk_use(&self, prev: Option<&Counters>, cur: &Counters) -> Vec<DiskUse> {

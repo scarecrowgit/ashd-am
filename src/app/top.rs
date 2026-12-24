@@ -29,10 +29,11 @@ fn parts(app: &AmApp, t: &Theme) -> Vec<Part> {
         p("2", "Memory", t.prism[1], b.mem, Box_::Mem),
         p("3", "Network", t.prism[2], b.net, Box_::Net),
         p("4", "Graphics", t.prism[3], b.gpu, Box_::Gpu),
-        p("5", "History", t.fg, b.hist, Box_::Hist),
+        p("5", "Disks", t.prism[4], b.disk, Box_::Disk),
+        p("6", "History", t.fg, b.hist, Box_::Hist),
     ];
     if app.has_battery() {
-        v.push(p("6", "Battery", t.fg, b.bat, Box_::Bat));
+        v.push(p("7", "Battery", t.fg, b.bat, Box_::Bat));
     }
     v
 }
@@ -98,7 +99,7 @@ pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             let items = LAYOUTS
                 .iter()
                 .enumerate()
-                .map(|(i, (name, _))| app.menu_item(("lay", i), i, *name, "", app.s.layout() == Some(i), cx).into_any_element())
+                .map(|(i, (name, _))| app.menu_item(("lay", i), i, *name, format!("Ctrl+{}", i + 1), app.s.layout() == Some(i), cx).into_any_element())
                 .collect();
             d.child(kit::menu(268., |c| c.right_0().top(px(34.)), items, cx))
         });

@@ -618,6 +618,12 @@ impl AmApp {
                 self.mi = self.s.layout().unwrap_or(0);
                 self.open_modal(Modal::Layout);
             }
+            // loads
+            Action::Layout(i) => self.set_layout(i, cx),
+            Action::IfaceMenu => {
+                self.mi = self.iface_index();
+                self.open_modal(Modal::Iface);
+            }
             Action::Kill => {
                 self.sig = 15;
                 self.sig_buf.clear();
@@ -677,6 +683,7 @@ impl AmApp {
                     Box_::Gpu => bx.gpu = !bx.gpu,
                     Box_::Hist => bx.hist = !bx.hist,
                     Box_::Bat => bx.bat = !bx.bat,
+                    Box_::Disk => bx.disk = !bx.disk,
                 }
                 self.save_settings(cx);
             }
@@ -731,6 +738,7 @@ impl AmApp {
                 Some(Modal::Kill) => self.sig = (self.sig + d).clamp(1, 31),
                 Some(Modal::User) => self.mi = (self.mi as i32 + d).clamp(0, self.user_list(m).len() as i32 - 1).max(0) as usize,
                 Some(Modal::Layout) => self.mi = (self.mi as i32 + d).clamp(0, LAYOUTS.len() as i32 - 1) as usize,
+                Some(Modal::Iface) => self.mi = (self.mi as i32 + d).clamp(0, self.iface_count() as i32 - 1).max(0) as usize,
                 Some(Modal::Sort) => self.mi = (self.mi as i32 + d).clamp(0, ORDERS.len() as i32) as usize,
                 _ => {}
             },
@@ -744,6 +752,10 @@ impl AmApp {
                 Some(Modal::Layout) => {
                     self.modal = None;
                     self.set_layout(self.mi, cx);
+                }
+                Some(Modal::Iface) => {
+                    self.modal = None;
+                    self.iface = self.mi;
                 }
                 Some(Modal::Sort) => {
                     // under the columns: "Turn it over"
@@ -802,6 +814,15 @@ impl AmApp {
         self.s.boxes = LAYOUTS[i.min(LAYOUTS.len() - 1)].1;
         self.save_settings(cx);
         cx.notify();
+    }
+
+    /// loads: how many network interfaces there are, and which of them is on screen.
+    pub fn iface_count(&self) -> usize {
+        self.snap.as_ref().map_or(0, |s| s.ifaces.len())
+    }
+
+    pub fn iface_index(&self) -> usize {
+        self.iface % self.iface_count().max(1)
     }
 
     /// A line of the open dropdown: the pointer moves the same highlight as the arrows, a
@@ -1031,7 +1052,7 @@ impl Render for AmApp {
             .font_family(t.font_sans.clone())
             .overflow_hidden()
             .child(top::render(self, &m, cx))
-            .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
+            .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || boxes.disk || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
             .child(
                 div()
                     .flex()

@@ -78,6 +78,8 @@ pub enum Modal {
     Sort,
     /// The layout dropdown in the top line.
     Layout,
+    /// loads: the interface dropdown under "Network".
+    Iface,
     /// Battery usage and health (only on a machine with a battery).
     Battery,
 }
@@ -85,7 +87,7 @@ pub enum Modal {
 impl Modal {
     /// A dropdown under its button, not a dialog over a scrim.
     pub fn is_menu(self) -> bool {
-        matches!(self, Modal::User | Modal::Sort | Modal::Layout)
+        matches!(self, Modal::User | Modal::Sort | Modal::Layout | Modal::Iface)
     }
 }
 
@@ -131,6 +133,8 @@ pub enum Box_ {
     Gpu,
     Hist,
     Bat,
+    /// loads
+    Disk,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,6 +160,9 @@ pub enum Action {
     SortMenu,
     UserMenu,
     LayoutMenu,
+    // loads: one of `settings::LAYOUTS`, the interface dropdown
+    Layout(usize),
+    IfaceMenu,
     Battery,
     Kill,
     Quit,
@@ -229,7 +236,7 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     Key::Enter => Some(A::ModalPick),
                     _ => None,
                 },
-                Modal::User | Modal::Sort | Modal::Layout => match p.key {
+                Modal::User | Modal::Sort | Modal::Layout | Modal::Iface => match p.key {
                     Key::Down => Some(A::ModalMove(1)),
                     Key::Up => Some(A::ModalMove(-1)),
                     Key::Enter => Some(A::ModalPick),
@@ -267,6 +274,9 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                 Key::F(8) => A::Nice(1),
                 Key::F(9) => A::Kill,
                 Key::F(10) => A::Quit,
+                // loads: Ctrl and a number picks a layout, never a part
+                Key::Char(c @ '1'..='4') if p.ctrl => A::Layout(c as usize - '1' as usize),
+                Key::Char('0'..='9') if p.ctrl => return None,
                 Key::Char(c) => match c {
                     '{' => A::WiderRange,
                     '}' => A::NarrowerRange,
@@ -309,8 +319,9 @@ pub fn action(mode: Mode, p: Press) -> Option<Action> {
                     '2' => A::ToggleBox(Box_::Mem),
                     '3' => A::ToggleBox(Box_::Net),
                     '4' => A::ToggleBox(Box_::Gpu),
-                    '5' => A::ToggleBox(Box_::Hist),
-                    '6' => A::ToggleBox(Box_::Bat),
+                    '5' => A::ToggleBox(Box_::Disk),
+                    '6' => A::ToggleBox(Box_::Hist),
+                    '7' => A::ToggleBox(Box_::Bat),
                     'b' | 'B' => A::Battery,
                     'N' => A::IfaceNext,
                     _ => return None,
@@ -447,7 +458,14 @@ mod tests {
         assert_eq!(action(Mode::Main, key("tab", None, true)), Some(Action::PrevScreen));
         assert_eq!(m("y", "y", false), None);
         assert_eq!(m("b", "B", true), Some(Action::Battery));
-        assert_eq!(m("6", "6", false), Some(Action::ToggleBox(Box_::Bat)));
+        for (k, b) in [("1", Box_::Cpu), ("2", Box_::Mem), ("4", Box_::Gpu), ("5", Box_::Disk), ("6", Box_::Hist), ("7", Box_::Bat)] {
+            assert_eq!(m(k, k, false), Some(Action::ToggleBox(b)));
+        }
+        assert_eq!(m("8", "8", false), None);
+        let ctrl = |k: &str| action(Mode::Main, from_gpui(k, None, false, true, false));
+        assert_eq!((ctrl("1"), ctrl("4"), ctrl("5")), (Some(Action::Layout(0)), Some(Action::Layout(3)), None));
+        assert!(Modal::Iface.is_menu());
+        assert_eq!(action(Mode::Modal(Modal::Iface), key("down", None, false)), Some(Action::ModalMove(1)));
         assert_eq!(action(Mode::Modal(Modal::Battery), key("b", Some("B"), true)), Some(Action::Close));
         assert_eq!(action(Mode::Modal(Modal::Battery), key("escape", None, false)), Some(Action::Close));
     }
