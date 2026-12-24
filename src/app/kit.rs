@@ -1,7 +1,7 @@
 //! Small building blocks matching the mock's recurring styles.
 
 use gpui::{
-    AnyElement, AnyView, App, Background, BorderStyle, Bounds, ContentMask, Context, Deferred, Div, ElementId, FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, Window,
+    AnyElement, AnyView, App, Background, BorderStyle, Bounds, ContentMask, Context, Deferred, Div, ElementId, FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, TextRun, Window,
     canvas, deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size, svg,
 };
 
@@ -50,6 +50,38 @@ pub fn mono(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
 pub fn sans(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
     let t = theme(cx);
     div().font_family(t.font_sans.clone()).text_size(px(size)).whitespace_nowrap().child(text.into())
+}
+
+/// One line of text that shrinks with its box and then ends in "…". Set size and line height
+/// on it, padding around it. GPUI's own `text_ellipsis` keeps the first measure of a line, so
+/// it never cuts one in a flexible box: here the text itself only makes the width, unseen,
+/// and what fits is painted over it.
+pub fn clipped(text: impl Into<SharedString>, color: Hsla) -> Div {
+    let text: SharedString = text.into();
+    let shown = text.clone();
+    div().relative().min_w_0().overflow_hidden().whitespace_nowrap().child(div().text_color(gpui::transparent_black()).child(text)).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, cx| {
+                let style = window.text_style();
+                let size = style.font_size.to_pixels(window.rem_size());
+                let height = style.line_height.to_pixels(size.into(), window.rem_size());
+                let shape = |s: SharedString, window: &Window| {
+                    let run = TextRun { color, ..style.to_run(s.len()) };
+                    window.text_system().shape_line(s, size, &[run], None)
+                };
+                let mut line = shape(shown.clone(), window);
+                if line.width > b.size.width + px(0.5) {
+                    let room = (b.size.width - shape("…".into(), window).width).max(px(0.));
+                    let cut = line.index_for_x(room).unwrap_or(0);
+                    line = shape(format!("{}…", shown[..cut].trim_end()).into(), window);
+                }
+                let _ = line.paint(b.origin, height, window, cx);
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
 }
 
 /// A caps label: mono 11, uppercase, subtle (no letter-spacing in GPUI).
@@ -265,7 +297,7 @@ pub fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, note: 
         .text_color(if checked || cursor { t.strong } else { t.fg })
         .when(cursor, |d| d.bg(t.line))
         .when(checked && !cursor, |d| d.bg(t.surface_2))
-        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(text.into()))
+        .child(clipped(text, if checked || cursor { t.strong } else { t.fg }).flex_1())
         .child(mono(note, 12., cx).text_color(t.subtle))
 }
 

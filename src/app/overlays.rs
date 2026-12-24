@@ -65,7 +65,7 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElemen
                 .on_click(cx.listener(move |app, _, w, cx| app.apply(a.clone(), w, cx)))
         }))
         .children(state.map(|s| {
-            div().flex_1().min_w_0().pl(px(12.)).flex().justify_end().child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(t.subtle).child(s))
+            div().flex_1().min_w_0().pl(px(12.)).flex().justify_end().child(kit::clipped(s, t.subtle))
         }))
         .into_any_element()
 }
@@ -281,7 +281,7 @@ fn setup(app: &mut AmApp, cx: &mut Context<AmApp>) -> Div {
         _ => setup_colors(cx),
     };
     dialog("Setup", "←→ section · F2 / Esc close", 860., cx)
-        .child(div().flex().h(px(500.)).child(side).child(div().id("setup-body").flex_1().px(px(16.)).py(px(14.)).overflow_y_scroll().child(body)))
+        .child(div().flex().h(px(500.)).child(side).child(div().id("setup-body").flex_1().min_w_0().px(px(16.)).py(px(14.)).overflow_y_scroll().child(body)))
 }
 
 fn check_row(id: (&'static str, usize), on: bool, text: &str, key: &str, cx: &Context<AmApp>) -> Stateful<Div> {

@@ -118,9 +118,9 @@ impl ColId {
 
 /// The order menu: column, name, key.
 pub const ORDERS: [(ColId, &str, &str); 10] = [
-    (ColId::Cpu, "Processor", "P"),
-    (ColId::Mem, "Memory", "M"),
-    (ColId::Time, "Time", "T"),
+    (ColId::Cpu, "Processor", "Shift+P"),
+    (ColId::Mem, "Memory", "Shift+M"),
+    (ColId::Time, "Time", "Shift+T"),
     (ColId::Gpu, "Graphics", ""),
     (ColId::IoRate, "Disk", ""),
     (ColId::Pid, "PID", ""),

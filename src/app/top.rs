@@ -115,17 +115,7 @@ pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             div().flex_none().whitespace_nowrap().text_size(px(26.)).line_height(px(32.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(title(app, m)),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pt(px(6.))
-                .text_size(px(13.))
-                .line_height(px(19.))
-                .text_color(t.subtle)
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(sentence(app, m)),
+            div().flex_1().min_w_0().pt(px(6.)).child(kit::clipped(sentence(app, m), t.subtle).text_size(px(13.)).line_height(px(19.))),
         )
         .when(app.cursor.is_some(), |d| {
             d.child(kit::link("back-to-now", "Back to now", cx).on_click(cx.listener(|app, _, _, cx| {

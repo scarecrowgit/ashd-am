@@ -840,13 +840,13 @@ impl AmApp {
     /// (uid or None for all, label, count) for the user dropdown.
     pub fn user_list(&self, m: &Moment) -> Vec<(Option<u32>, String, usize)> {
         let mut by: HashMap<u32, (String, usize)> = HashMap::new();
-        for r in m.rows.iter().filter(|r| r.kind != Kind::Thread) {
+        for r in m.rows.iter().filter(|r| r.kind != Kind::Thread && r.state != 'X') {
             let e = by.entry(r.uid).or_insert_with(|| (r.user.to_string(), 0));
             e.1 += 1;
         }
         let mut v: Vec<(Option<u32>, String, usize)> = by.into_iter().map(|(u, (n, c))| (Some(u), n, c)).collect();
         v.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
-        let total = m.rows.iter().filter(|r| r.kind != Kind::Thread).count();
+        let total = m.rows.iter().filter(|r| r.kind != Kind::Thread && r.state != 'X').count();
         v.insert(0, (None, "Everyone".into(), total));
         v
     }

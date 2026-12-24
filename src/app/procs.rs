@@ -148,6 +148,12 @@ fn total(m: &Moment) -> u32 {
     m.frame.tasks[0] + m.frame.tasks[2]
 }
 
+/// How many of them a search or a user leaves; what has just ended is still drawn, not counted.
+fn left(m: &Moment) -> String {
+    let n = m.vis.iter().filter(|v| m.rows[v.ix].state != 'X').count();
+    format!("{} of {}", format::group(n as u64), format::group(total(m) as u64))
+}
+
 fn quiet(text: String, t: &Theme) -> Div {
     div().text_size(px(13.)).line_height(px(19.)).text_color(t.subtle).whitespace_nowrap().child(text)
 }
@@ -178,7 +184,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         .collect();
     let [_, threads, kernel, running] = m.frame.tasks;
     let count = if app.user.is_some() {
-        format!("{} of {}", format::group(m.vis.len() as u64), format::group(total(m) as u64))
+        left(m)
     } else {
         let mut s = format!("{} processes", format::group(total(m) as u64));
         if kernel > 0 {
@@ -239,7 +245,7 @@ fn bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
                 },
             )))
         })
-        .child(quiet(count, &t).flex_1().min_w_0().px(px(10.)).overflow_hidden().text_ellipsis())
+        .child(div().flex_1().min_w_0().px(px(10.)).child(kit::clipped(count, t.subtle).text_size(px(13.)).line_height(px(19.))))
         .when(!app.tags.is_empty(), |d| {
             d.child(kit::text_button("tagged", false, true, cx).child(format!("{} tagged", app.tags.len())).on_click(act(Action::UntagAll)))
         })
@@ -285,7 +291,7 @@ fn find_bar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
                 .when(!empty && app.finding, |d| d.child(caret().ml(px(1.))))
                 .on_click(cx.listener(|app, _, window, cx| app.apply(Action::Find, window, cx))),
         )
-        .child(quiet(format!("{} of {}", format::group(m.vis.len() as u64), format::group(total(m) as u64)), &t).flex_none().pr(px(6.)))
+        .child(quiet(left(m), &t).flex_none().pr(px(6.)))
         .child(
             kit::icon_button("find-close", "icons/close.svg", 16., false, cx).on_click(cx.listener(|app, _, window, cx| app.apply(Action::PromptCancel, window, cx))),
         )
@@ -329,7 +335,9 @@ fn header(app: &AmApp, cols: &[ColId], disk_curve: bool, cx: &mut Context<AmApp>
 
 /// What an empty list says.
 fn nothing(app: &AmApp, m: &Moment, filter: &Filter) -> Option<(String, &'static str)> {
-    if !m.have_rows {
+    if !m.have_rows && m.now - m.t < 86400. {
+        Some(("No processes at this moment".into(), "Nothing was recording them then."))
+    } else if !m.have_rows {
         Some(("No processes this far back".into(), "They are kept for 24 hours, the loads for 7 days."))
     } else if m.snap.is_none() || !m.vis.is_empty() {
         None
@@ -369,7 +377,8 @@ fn row(app: &AmApp, m: &Moment, j: usize, cols: &[ColId], row_h: f32, c: &Ctx, c
                 return name_cell(m, r, v, on, dim, tagged, o.basename, c, cx);
             }
             let d = col.def();
-            let cell = div().w(px(d.width)).flex_none().overflow_hidden().flex().when(d.right, |e| e.justify_end());
+            // a number longer than its column (a 7-digit pid) reaches into the gap, uncut
+            let cell = div().w(px(d.width)).flex_none().flex().map(|e| if d.right { e.justify_end() } else { e.overflow_hidden() });
             if col == ColId::Graph {
                 let color = if on { t.strong } else { t.subtle };
                 return cell.children(curve(m, r, c).map(|vals| {
@@ -422,7 +431,7 @@ fn name_cell(m: &Moment, r: &ProcRow, v: &VisRow, on: bool, dim: bool, tagged: b
     let args = if v.inside > 0 { format!("and {} inside", v.inside) } else { args.to_string() };
     let pid = r.pid;
     let strong = t.strong;
-    let clip = |d: Div| d.ml(px(8.)).min_w_0().overflow_hidden().text_ellipsis();
+    let with_path = c.path && !path.is_empty();
     div()
         .flex_1()
         .min_w_0()
@@ -449,8 +458,8 @@ fn name_cell(m: &Moment, r: &ProcRow, v: &VisRow, on: bool, dim: bool, tagged: b
             d.child(div().size(px(5.)).mr(px(7.)).flex_none().bg(t.strong).when(!tagged, |d| d.rounded(px(2.5))))
         })
         .child(div().flex_none().text_color(color).child(StyledText::new(name).with_highlights(marks)))
-        .when(!args.is_empty(), |d| d.child(clip(div()).text_size(px(12.)).text_color(t.subtle).child(args)))
-        .when(c.path && !path.is_empty(), |d| d.child(clip(mono(path.to_string(), 12., cx)).text_color(t.line_3)))
+        .when(!args.is_empty(), |d| d.child(kit::clipped(args, t.subtle).ml(px(8.)).text_size(px(12.))))
+        .when(with_path, |d| d.child(kit::clipped(path.to_string(), t.line_3).ml(px(8.)).font_family(t.font_mono.clone()).text_size(px(12.))))
 }
 
 /// (the program's path as it was started, its arguments); nothing for threads.
@@ -480,6 +489,7 @@ fn value(app: &AmApp, m: &Moment, r: &ProcRow, v: &VisRow, col: ColId, c: &Ctx) 
     // what a folded branch adds up
     let l = v.load(&m.rows);
     let size = |kb: u64| if kb == 0 { "—".to_string() } else { format::kib(kb as f64) };
+    let all = |b: u64| if b == 0 { "0".to_string() } else { format::bytes(b as f64) };
     match col {
         ColId::Pid => (r.pid.to_string(), Quiet),
         ColId::Ppid => (r.ppid.to_string(), Quiet),
@@ -506,8 +516,8 @@ fn value(app: &AmApp, m: &Moment, r: &ProcRow, v: &VisRow, col: ColId, c: &Ctx) 
         ColId::IoRate => some(format::percent(l.io_rate)),
         ColId::Rd => some(format::percent(l.rd_rate)),
         ColId::Wr => some(format::percent(l.wr_rate)),
-        ColId::IoRead => some(format::bytes(r.rd_bytes as f64)),
-        ColId::IoWrite => some(format::bytes(r.wr_bytes as f64)),
+        ColId::IoRead => some(all(r.rd_bytes)),
+        ColId::IoWrite => some(all(r.wr_bytes)),
         ColId::IoWait => some(format!("{:.1}", r.iowait)),
         ColId::Graph | ColId::Cmd => (String::new(), Quiet),
     }
@@ -526,7 +536,7 @@ fn curve(m: &Moment, r: &ProcRow, c: &Ctx) -> Option<Vec<f32>> {
         vals.get(i).copied().filter(|v| v.is_finite()).or(ran.then_some(0.))
     };
     let out: Vec<f32> = (0..CURVE_N).map(|k| at(k).unwrap_or(f32::NAN)).collect();
-    (paint::max_of(&out, 0.) >= floor).then(|| out.into_iter().map(|v| (v / full).sqrt().min(1.)).collect())
+    (paint::max_of(&out, 0.) >= floor).then(|| out.into_iter().map(|v| if v.is_finite() { (v / full).sqrt().min(1.) } else { v }).collect())
 }
 
 #[cfg(test)]
