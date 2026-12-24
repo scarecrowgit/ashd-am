@@ -1,9 +1,8 @@
 //! The top line: the moment on screen as a heading and a sentence, then range, time steps,
 //! interval, parts, layout, setup and keys. It drops controls as the window narrows.
 
-use gpui::{AnyElement, Context, FontWeight, Hsla, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, Hsla, div, prelude::*, px};
 
-use super::charts::text_w;
 use super::kit;
 use super::{AmApp, Moment};
 use crate::format::{self, ClockFmt};
@@ -62,7 +61,7 @@ fn sentence(app: &AmApp, m: &Moment) -> Vec<gpui::SharedString> {
     vec![format!("{when}, {} up {up}", s.machine.host).into(), format!("{when}, up {up}").into(), when.into()]
 }
 
-pub fn render(app: &AmApp, m: &Moment, window: &Window, cx: &mut Context<AmApp>) -> AnyElement {
+pub fn render(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
     let t = theme(cx).clone();
     let w = app.widths;
     let act = |a: Action| cx.listener(move |app: &mut AmApp, _: &gpui::ClickEvent, window, cx| app.apply(a.clone(), window, cx));
@@ -86,22 +85,13 @@ pub fn render(app: &AmApp, m: &Moment, window: &Window, cx: &mut Context<AmApp>)
     }));
 
     let open = app.modal == Some(Modal::Layout);
-    const OWN: &str = "My own";
-    let shown = app.s.layout().map(|i| LAYOUTS[i].0).unwrap_or(OWN);
-    // always as wide as its longest name, so that the buttons before it stay where they are;
-    // where the sentence needs the room, as wide as the third longest, the others are cut
-    let mut names: Vec<f32> = LAYOUTS.iter().map(|l| l.0).chain([OWN]).map(|n| text_w(window, n, &t.font_sans, 13.).ceil()).collect();
-    names.sort_by(|a, b| b.total_cmp(a));
-    let name_w = names[if app.win_w >= 1400. { 0 } else { 2 }];
+    let shown = app.s.layout().map(|i| LAYOUTS[i].0).unwrap_or("My own");
     let layout = div()
         .relative()
         .flex_none()
         .child(
             kit::text_button("layout", open, true, cx)
-                .w(px(name_w + 33.))
-                .justify_end()
-                .child(kit::clipped_plain(shown))
-                .tooltip(move |_, cx| kit::tooltip(shown, cx))
+                .child(shown)
                 .child(kit::icon("icons/chevron_down.svg", 14., if open { t.strong } else { t.fg }))
                 .on_click(act(Action::LayoutMenu)),
         )

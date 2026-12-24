@@ -1233,7 +1233,7 @@ impl Render for AmApp {
             }
             self.modal = None;
         }
-        root.child(top::render(self, &m, window, cx))
+        root.child(top::render(self, &m, cx))
             .when(boxes.cpu || boxes.mem || boxes.net || boxes.gpu || boxes.disk || (boxes.bat && m.pseries.is_some()), |d| d.child(meters::render(self, &m, cx)))
             .child(
                 div()
