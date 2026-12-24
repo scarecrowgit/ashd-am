@@ -99,7 +99,7 @@ fn at(t: f64, now: f64) -> String {
 /// left is counted from.
 fn headline(p: &PowerFrame, rate: Option<f32>, plug_changed: Option<f64>, now: f64) -> (String, String) {
     let level = format!("{}%", p.level.round() as i32);
-    let left = rate.and_then(|w| power::time_left(p, w)).filter(|s| *s >= 60.0).map(hm);
+    let left = rate.and_then(|w| power::time_left(p, w)).filter(|s| *s >= 60.0).map(|s| hm((s / 60.0).floor() * 60.0));
     let watts = p.watts.map(|w| format::watts(w as f64));
     let out = !p.plugged();
     let (title, doing) = match p.status {
@@ -215,24 +215,24 @@ fn tiles(info: &BatteryInfo, level: f32, draw: Option<f64>, rapl: Option<&Rapl>,
             div().text_size(px(if narrow { 20. } else { 24. })).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(c.value),
             div().text_size(px(13.)).text_color(t.fg_muted).child(c.name),
         );
-        kit::grow(div(), c.grow)
-            .min_w_0()
-            .overflow_hidden()
+        let cell = div()
             .pt(px(10.))
             .pb(px(14.))
             .pl(px(if narrow { 14. } else { 20. }))
             .pr(px(if narrow { 10. } else { 16. }))
-            .when(i > 0, |d| d.border_l_1().border_color(t.line))
             .whitespace_nowrap()
             .map(|d| {
                 if narrow {
                     d.child(value.line_height(px(24.))).child(unit.line_height(px(18.)))
                 } else {
-                    d.child(div().h(px(30.)).line_height(px(30.)).flex().items_baseline().gap(px(7.)).child(value).child(unit))
+                    // on one baseline
+                    d.child(div().h(px(30.)).line_height(px(30.)).flex().gap(px(7.)).child(value.pt(px(1.))).child(unit.pt(px(4.))))
                 }
             })
             .child(div().h(px(19.)).child(kit::clipped(c.note, t.subtle).text_size(px(13.)).line_height(px(19.))))
-            .children(c.line.map(|f| div().mt(px(9.)).flex().child(kit::bar(f as f32, 2., t.strong, cx))))
+            .children(c.line.map(|f| div().mt(px(9.)).flex().child(kit::bar(f as f32, 2., t.strong, cx))));
+        // the padding is inside: on the cell itself it would count into the shares
+        kit::grow(div(), c.grow).min_w_0().overflow_hidden().when(i > 0, |d| d.border_l_1().border_color(t.line)).child(cell)
     }))
 }
 
@@ -463,8 +463,8 @@ fn days(r: &Report, full: Option<f64>, narrow: bool, cx: &Context<AmApp>) -> Div
             .flex()
             .flex_wrap()
             .gap_x(px(22.))
-            .children(legend.into_iter().map(|(m, n)| div().flex().items_center().gap(px(8.)).child(m).child(small(n, cx))))
-            .child(small("Empty: nothing was measured", cx)),
+            .children(legend.into_iter().map(|(m, n)| div().h(px(20.)).flex().items_center().gap(px(8.)).child(m).child(small(n, cx))))
+            .child(div().h(px(20.)).flex().items_center().child(small("Empty: nothing was measured", cx))),
     )
 }
 
@@ -542,9 +542,10 @@ pub fn view(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement 
     // two columns, or one under the other
     let pair = |a: Option<Div>, b: Option<Div>, share: (f32, f32)| {
         let both = a.is_some() && b.is_some();
-        div().flex().when(mid, |d| d.flex_col()).border_color(t.line).children(a.map(|d| if mid { d } else { kit::grow(d, share.0).min_w_0() })).children(b.map(|d| {
-            let d = if mid { d } else { kit::grow(d, share.1).min_w_0() };
-            d.when(both && !mid, |d| d.border_l_1().border_color(t.line).pl(px(24.))).when(both && mid, |d| d.border_t_1().border_color(t.line))
+        let cell = |d: Div, g: f32| if mid { div().child(d) } else { kit::grow(div(), g).min_w_0().child(d) };
+        div().flex().when(mid, |d| d.flex_col()).border_color(t.line).children(a.map(|d| cell(d, share.0))).children(b.map(|d| {
+            let d = if both && !mid { d.pl(px(24.)) } else { d };
+            cell(d, share.1).border_color(t.line).when(both, |c| if mid { c.border_t_1() } else { c.border_l_1() })
         }))
     };
     let part = |pt: f32, pb: f32| div().pt(px(pt)).pb(px(pb)).pl(px(20.)).pr(px(20.));
@@ -646,7 +647,7 @@ mod tests {
         let now = format::local_midnight(1_797_510_801.0) + 15.0 * 3600.0;
         let mut p = PowerFrame { level: 86.0, status: BatStatus::Discharging, watts: Some(6.2), energy: Some(35.2), full: Some(40.9), ac: Some(false), ..Default::default() };
         let out = now - 3660.0;
-        assert_eq!(headline(&p, Some(6.2), Some(out), now), ("5 h 41 min left".into(), format!("86%, using 6.2 W, unplugged at {}", clock(out))));
+        assert_eq!(headline(&p, Some(6.2), Some(out), now), ("5 h 40 min left".into(), format!("86%, using 6.2 W, unplugged at {}", clock(out))));
         assert_eq!(headline(&p, None, None, now), ("86%".into(), "using 6.2 W, on battery".into()));
         (p.status, p.ac, p.watts) = (BatStatus::Charging, Some(true), Some(20.0));
         assert_eq!(headline(&p, Some(20.0), None, now), ("Full in 17 min".into(), "86%, 20 W into the battery, on the charger".into()));

@@ -15,11 +15,12 @@ htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its t
   laptop also battery level and power (draw / charge rate, time on the charger tinted, suspends
   and unrecorded stretches bridged by a dashed line, never an invented draw) and lane marks
   for charger plugged in / unplugged, 20 % and 10 %, and each suspend with its drain
-- battery view (`b`): usage today, yesterday, each of the last 7 days, since unplugged and
-  since the last full charge — screen on, awake with the screen off, asleep, on battery, on
-  the charger, Wh and % spent, average draw with the screen on, drain while asleep, Wh charged
-  and plug-ins — then each suspend, the last discharges, where the draw goes (RAPL) and the
-  pack's health, cycles and voltage. Time with no samples is shown as no data, not as idle
+- battery view (`b`, in place of the whole window): time left; what is in the pack, its
+  health, cycles and voltage; time awake and asleep, screen on and off, energy used and
+  charged and how long a full pack lasts, since the last full charge, today and over seven
+  days; where the draw goes (RAPL); each day by the hour; the last nights with their drain and
+  the last stretches from one charger to the next. Hours with no samples stay empty, they are
+  never counted as idle
 - **time cursor**: hover a chart to preview a moment, click to pin it, `←` `→` (`⇧` ×10) to
   step, `{` `}` for the range (5 min, 1 h, 24 h, 7 days). The table, meters and detail panel
   all show that moment

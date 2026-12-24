@@ -312,9 +312,12 @@ pub fn plug_changed(frames: &[PowerFrame]) -> Option<f64> {
     (w[1].t - w[0].t <= MAX_AWAKE_GAP).then_some(w[1].t)
 }
 
-/// When the battery was last full (status Full, or ≥ 99.5 % on the charger).
+/// When the battery was last full (status Full, or ≥ 99.5 % on the charger): the moment it
+/// left the charger where a sample saw that.
 pub fn last_full(frames: &[PowerFrame]) -> Option<f64> {
-    frames.iter().rev().find(|f| f.status == BatStatus::Full || (f.plugged() && f.level >= 99.5)).map(|f| f.t)
+    let i = frames.iter().rposition(|f| f.status == BatStatus::Full || (f.plugged() && f.level >= 99.5))?;
+    let next = frames.get(i + 1).filter(|n| n.t - frames[i].t <= MAX_AWAKE_GAP);
+    Some(next.unwrap_or(&frames[i]).t)
 }
 
 /// One suspend.
@@ -890,7 +893,7 @@ mod tests {
         let s = since_unplug(&g.out).unwrap();
         assert!(s.end.is_some(), "on the charger now: the last session");
         let full = last_full(&g.out).unwrap();
-        assert!(close(full, 700_300.0, 0.1));
+        assert!(close(full, 700_330.0, 0.1), "the first sample off the charger");
         let st = discharges(&g.out, 10.0);
         assert_eq!(st.len(), 1);
         assert!(close(st[0].asleep, 3600.0, 0.1));
