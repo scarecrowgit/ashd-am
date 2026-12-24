@@ -452,6 +452,8 @@ pub struct Machine {
     pub phys_cores: usize,
     pub ncpu: usize,
     /// CPUs sharing cpu0's L3 ("ccd 0").
+    // panel: reads the dies itself (`inspect::topology`)
+    #[allow(dead_code)]
     pub ccd0: Vec<usize>,
     pub gpu: Option<GpuInfo>,
 }

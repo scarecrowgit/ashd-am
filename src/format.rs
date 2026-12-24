@@ -66,6 +66,8 @@ pub fn uptime(sec: f64) -> String {
 }
 
 /// Elapsed time for the detail panel: `3d 04h`, `2h 05m`, `7m`.
+// panel: the old panel was its last user
+#[allow(dead_code)]
 pub fn elapsed(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     if s >= 86400 {
@@ -152,6 +154,8 @@ pub fn clock_of(l: Local, f: ClockFmt) -> String {
 }
 
 /// `Nov 23`.
+// panel: the old panel was its last user
+#[allow(dead_code)]
 pub fn date(t: f64) -> String {
     let l = local(t);
     format!("{} {:02}", MONTHS[l.month as usize % 12], l.day)

@@ -129,6 +129,8 @@ pub struct AmApp {
     inspect_task: Option<Task<()>>,
     pub strace: Option<Strace>,
     pub strace_err: Option<String>,
+    // panel: what the panel of the chosen process keeps
+    panel: detail::Panel,
     strace_tx: mpsc::Sender<()>,
     theme_forced: bool,
     theme_seen: Option<(Option<SystemTime>, String)>,
@@ -233,6 +235,8 @@ impl AmApp {
             inspect_task: None,
             strace: None,
             strace_err: None,
+            // panel
+            panel: detail::Panel::default(),
             strace_tx,
             theme_forced,
             theme_seen: None,
@@ -950,9 +954,6 @@ impl AmApp {
             if tab != DetailTab::Info {
                 self.load_inspect(pid, cx);
             }
-            if tab == DetailTab::Trace && self.strace.as_ref().is_none_or(|s| s.pid != pid) {
-                self.attach_strace(pid, false);
-            }
         }
     }
 
@@ -1014,6 +1015,8 @@ impl Render for AmApp {
                 self.load_inspect(pid, cx);
             }
         }
+        // panel: its own reads, and no trace goes on behind another process
+        detail::sync(self, &m, cx);
         let boxes = self.s.boxes;
         let only_side = self.widths.narrow && self.side_open;
         div()

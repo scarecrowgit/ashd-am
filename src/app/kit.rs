@@ -332,6 +332,34 @@ pub fn tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
     cx.new(|_| Tip(text)).into()
 }
 
+// panel: a tooltip for what a line had to cut
+struct LongTip(SharedString);
+
+impl Render for LongTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx);
+        div()
+            .max_w(px(480.))
+            .px(px(8.))
+            .py(px(4.))
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.line_2)
+            .rounded(R_SM)
+            .font_family(t.font_mono.clone())
+            .text_size(px(12.))
+            .line_height(px(17.))
+            .text_color(t.fg)
+            .child(div().line_clamp(16).child(self.0.clone()))
+    }
+}
+
+/// For `.tooltip(…)`: a whole path or value, wrapped, in mono.
+pub fn long_tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
+    let text = text.into();
+    cx.new(|_| LongTip(text)).into()
+}
+
 /// The lit top edge of a dialog card: its border turns white at the top and fades out within
 /// 90 px. A sibling over the card in a `relative()` wrapper of its size (corners `R_XL`).
 pub fn lit_edge(cx: &App) -> impl IntoElement {
