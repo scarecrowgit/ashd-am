@@ -340,7 +340,9 @@ fn average_since_unplug(app: &AmApp, t: f64) -> Option<(f32, bool)> {
     let frames = &frames[..frames.partition_point(|f| f.t <= t)];
     let s = power::since_unplug(frames)?;
     let u = power::usage(frames, s.start, s.end.unwrap_or(t));
-    (u.on_battery >= 60.0).then(|| ((u.spent_wh / (u.on_battery / 3600.0)) as f32, !s.from_data_start))
+    let w = u.spent_wh / (u.on_battery / 3600.0);
+    // energy that moved: a gauge that stands still is no draw of 0.0 W
+    (u.on_battery >= 60.0 && u.spent_wh >= 0.05 && w >= 0.05).then_some((w as f32, !s.from_data_start))
 }
 
 fn label(r: &Row, w: f32, gap: f32, on: Option<bool>, cx: &mut Context<AmApp>) -> Div {

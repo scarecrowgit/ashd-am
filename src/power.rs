@@ -154,10 +154,10 @@ impl Usage {
     pub fn awake_batt(&self) -> f64 {
         (self.on_battery - self.asleep_batt).max(0.0)
     }
-    /// Average draw while awake on battery (needs five minutes of it).
+    /// Average draw while awake on battery (needs five minutes of it, and energy that moved).
     pub fn awake_w(&self) -> Option<f64> {
-        let wh = self.spent_wh - self.sleep_wh;
-        (self.awake_batt() >= 300.0 && wh > 0.0).then(|| wh / (self.awake_batt() / 3600.0))
+        let w = (self.spent_wh - self.sleep_wh) / (self.awake_batt() / 3600.0);
+        (self.awake_batt() >= 300.0 && w >= MEASURABLE).then_some(w)
     }
 }
 
@@ -465,10 +465,20 @@ pub fn avg_draw(frames: &[PowerFrame], t: f64, span_s: f64) -> Option<f32> {
     (n > 0).then(|| (sum / n as f64) as f32)
 }
 
-/// Seconds until empty (discharging) or full (charging) at `watts`; None below a quarter
-/// watt, without energy figures, or beyond 100 h.
+/// A machine that is awake draws more than this, W: less is a gauge that does not move.
+pub const MEASURABLE: f64 = 0.25;
+
+/// Seconds a pack lasts that loses `per_hour` % of itself an hour. Longer than a week nobody
+/// believes, and nothing measured it.
+pub fn pack_lasts(per_hour: f64) -> Option<f64> {
+    let s = 100.0 / per_hour * 3600.0;
+    (per_hour > 0.0 && s <= 7.0 * 86400.0).then_some(s)
+}
+
+/// Seconds until empty (discharging) or full (charging) at `watts`; None below what is
+/// [`MEASURABLE`], without energy figures, or beyond 100 h.
 pub fn time_left(p: &PowerFrame, watts: f32) -> Option<f64> {
-    if !watts.is_finite() || watts < 0.25 {
+    if !watts.is_finite() || (watts as f64) < MEASURABLE {
         return None;
     }
     let now = p.wh()?;

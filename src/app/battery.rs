@@ -61,7 +61,10 @@ fn wh(e: f64) -> String {
 /// What a suspend cost: `−2.1%` of the pack, from the energy where the pack's size is known
 /// (the level only comes in whole percents).
 fn drain(e: f64, pct: f64, full: Option<f64>) -> String {
-    format!("−{:.1}%", full.map_or(pct, |f| e / f * 100.0))
+    match full.map_or(pct, |f| e / f * 100.0) {
+        p if p < 0.05 => "0%".into(),
+        p => format!("−{p:.1}%"),
+    }
 }
 
 fn weekday(t: f64) -> &'static str {
@@ -239,7 +242,9 @@ fn tiles(info: &BatteryInfo, level: f32, draw: Option<f64>, rapl: Option<&Rapl>,
 /// A cell of the periods table: the value and a quiet second one.
 type Cell = (String, String);
 
-const PERIOD_ROWS: [&str; 9] = ["On battery, awake", "Screen on", "Screen off", "Asleep", "Used", "A full pack lasts", "On the charger", "Charged", "Not measured"];
+const PERIOD_ROWS: [&str; 9] = ["On battery, awake", "Screen on", "Screen off", "Asleep", "Used", LASTS, "On the charger", "Charged", "Not measured"];
+/// An estimate: without one for any period its row is left out.
+const LASTS: &str = "A full pack lasts";
 
 fn period(u: &Usage, full: Option<f64>) -> [Cell; 9] {
     let one = |a: String| (a, String::new());
@@ -265,7 +270,7 @@ fn period(u: &Usage, full: Option<f64>) -> [Cell; 9] {
         } else {
             one(NONE.into())
         },
-        pace.map_or_else(|| one(NONE.into()), |p| (hm(100.0 / p * 3600.0), format!("{p:.1}%/h"))),
+        pace.and_then(|p| Some((hm(power::pack_lasts(p)?), format!("{p:.1}%/h")))).unwrap_or_else(|| one(NONE.into())),
         one(hm(u.on_charger)),
         (
             wh(u.charged_wh),
@@ -314,7 +319,7 @@ fn lasts(r: &Report, full: Option<f64>, cx: &Context<AmApp>) -> Div {
         .child(row(String::new()).children(
             cols.iter().map(|(n, g, _)| kit::grow(div(), *g).min_w_0().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(n.clone())),
         ))
-        .children(PERIOD_ROWS.iter().enumerate().map(|(i, name)| {
+        .children(PERIOD_ROWS.iter().enumerate().filter(|(i, name)| **name != LASTS || cols.iter().any(|c| c.2[*i].0 != NONE)).map(|(i, name)| {
             row(name.to_string()).border_t_1().border_color(t.line).children(cols.iter().map(|(_, g, c)| {
                 let (a, b) = c[i].clone();
                 kit::grow(div(), *g).min_w_0().flex().gap(px(8.)).child(num(a, cx)).child(num(b, cx).text_color(t.subtle))
@@ -494,7 +499,7 @@ fn nights(r: &Report, full: Option<f64>, cx: &Context<AmApp>) -> Vec<Div> {
             detail += ", on the charger";
         } else if !s.on_battery {
             detail += ", charged meanwhile";
-        } else if let Some(w) = s.avg_w() {
+        } else if let Some(w) = s.avg_w().filter(|w| *w >= 0.05) {
             detail += &format!(", {} W", format::watts(w));
         }
         let cost = if s.on_battery { drain(s.wh, s.pct, full) } else { NONE.into() };
@@ -679,5 +684,14 @@ mod tests {
         let c = period(&u, Some(40.9)).map(|(a, b)| format!("{a} {b}").trim().to_string());
         assert_eq!(c, ["1 h 12 min 4.8 W", "1 h 08 min", "4 min", "—", "5.7 Wh 14%", "8 h 35 min 11.7%/h", "—", "—", "—"]);
         assert!(period(&Usage::default(), Some(40.9)).iter().all(|(a, b)| a == "—" && b.is_empty()));
+        // hours on battery and a gauge that hardly moved: no draw, no 3 502 hours
+        let still = Usage { spent_wh: 0.02, spent_pct: 0.1, ..u.clone() };
+        let c = period(&still, Some(40.9));
+        assert_eq!((c[0].1.as_str(), &c[5]), ("", &("—".to_string(), String::new())));
+        // the same from the level alone, where no energy is known
+        let slow = Usage { on_battery: 36000.0, spent_wh: 0.0, spent_pct: 1.0, ..u };
+        assert_eq!(period(&slow, None)[5].0, "—");
+        assert_eq!((power::pack_lasts(0.0), power::pack_lasts(0.5), power::pack_lasts(1.0)), (None, None, Some(360_000.0)));
+        assert_eq!((drain(0.01, 0.0, Some(40.9)), drain(0.86, 2.0, Some(40.9))), ("0%".into(), "−2.1%".into()));
     }
 }
