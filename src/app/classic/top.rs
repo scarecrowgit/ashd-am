@@ -210,7 +210,7 @@ pub fn toolbar(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             ))
         })))
         .child(
-            kit::tool_button("preset", None, format!("preset {} · {}", app.s.preset() + 1, PRESETS[app.s.preset()].0), t.line, t.fg_muted, cx)
+            kit::tool_button("preset", None, format!("preset {} · {}", app.s.classic.preset + 1, PRESETS[app.s.classic.preset].0), t.line, t.fg_muted, cx)
                 .px(px(9.))
                 .on_click(cx.listener(|app, _, _, cx| app.next_preset(cx))),
         )

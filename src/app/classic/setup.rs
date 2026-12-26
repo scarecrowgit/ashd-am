@@ -249,7 +249,7 @@ fn setup_meters(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
         )
         .child(
             div().flex().items_center().gap(px(10.)).mt(px(10.)).child(sans("Layout preset", 12., cx)).child(
-                kit::tool_button("preset2", None, format!("preset {} · {}", app.s.preset() + 1, PRESETS[app.s.preset()].0), ring(app, Ctl::Preset, t.line, cx), t.fg, cx)
+                kit::tool_button("preset2", None, format!("preset {} · {}", app.s.classic.preset + 1, PRESETS[app.s.classic.preset].0), ring(app, Ctl::Preset, t.line, cx), t.fg, cx)
                     .h(px(26.))
                     .on_click(on_press(Ctl::Preset, cx)),
             ),
@@ -335,7 +335,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                 .items_center()
                 .gap(px(6.))
                 .child(
-                    div()
+                    framed(div(), app, Ctl::Column(c), cx)
                         .id(("col", k))
                         .flex_1()
                         .flex()
@@ -345,7 +345,7 @@ fn setup_columns(app: &mut AmApp, cx: &mut Context<AmApp>) -> AnyElement {
                         .font_family(t.font_mono.clone())
                         .text_size(px(11.5))
                         .cursor_pointer()
-                        .child(framed(check(on, 13., cx), app, Ctl::Column(c), cx))
+                        .child(check(on, 13., cx))
                         .child(text::def(c).header)
                         .on_click(on_press(Ctl::Column(c), cx)),
                 )

@@ -62,6 +62,7 @@ pub(super) fn act(app: &mut AmApp, a: &Action, cx: &mut Context<AmApp>) -> bool 
             let bat = app.s.boxes.bat;
             app.s.boxes = LAYOUTS[(*i).min(LAYOUTS.len() - 1)].1;
             (app.s.boxes.bat, app.s.boxes.disk) = (bat, true);
+            app.s.match_preset();
             app.save_settings(cx);
         }
         // paths show at every width
@@ -75,7 +76,7 @@ pub(super) fn act(app: &mut AmApp, a: &Action, cx: &mut Context<AmApp>) -> bool 
 
 impl AmApp {
     pub(super) fn next_preset(&mut self, cx: &mut Context<Self>) {
-        self.s.set_preset(self.s.preset() + 1);
+        self.s.set_preset(self.s.classic.preset + 1);
         self.save_settings(cx);
         cx.notify();
     }

@@ -2,7 +2,7 @@
 
 An activity monitor for Wayland, written in Rust with [GPUI](https://gpui.rs): everything
 htop and btop do, plus a time cursor. Part of a niri desktop rice; follows its theme
-(Lumen, Ash).
+(Lumen, Ash; Ash also keeps the layout from before Lumen).
 
 - loads: the processor core by core and by die (curves / lines / numbers, frequency,
   temperatures, load), memory (used / shared / buffers / cache / free, swap), network per

@@ -255,6 +255,7 @@ impl AmApp {
             cx.set_global(Theme::resolved(name, cx));
         }
         s.use_design(theme::theme(cx).name.design());
+        s.match_preset();
         let hist = Arc::new(RwLock::new(History::new()));
         let (tx, rx) = smol::channel::bounded::<Arc<Snapshot>>(2);
         let cmd = sampler::spawn(hist.clone(), Some(tx), Duration::from_millis(s.interval_ms));
@@ -430,6 +431,7 @@ impl AmApp {
             return;
         }
         self.s.use_design(name.design());
+        self.s.match_preset();
         // the places of the arrows and the lines of the order menu are not the same
         (self.setup_at, self.setup_menu) = (None, false);
         match self.modal {

@@ -74,7 +74,7 @@ places and Space presses. The keys sheet is `keymap::HELP`; a test presses every
 GPUI: `app/mod.rs` (`AmApp`: state, `Moment` = what is on screen, action handling),
 `app/{top,meters,charts,procs,detail,overlays,signal,setup,keys,battery}.rs` (regions; `battery.rs` is the
 `B` view), `app/paint.rs` (canvas
-lines/areas), `app/kit.rs` (small styled pieces).
+lines/areas), `app/kit.rs` (small styled pieces), `app/classic/` (the design of the theme Ash, see Look).
 
 ## Loads
 
@@ -137,17 +137,26 @@ pack gained counts as charged.
 
 ## Look
 
-The design is Lumen; Ash has the same layout, sizes and type in its own colours.
+There are two designs, and the design is a property of the theme (`ThemeName::design`). Lumen is
+the design described here. Ash is drawn as the window was before Lumen: `app/classic` is that
+drawing code, on today's state. State, keys, what an action does, its words and its checks are
+one for both; `classic::act` holds the few keys that must follow the picture (the order dialog
+lists the table's columns, the signals stand in two columns of sixteen). `Settings::use_design`
+swaps what the designs keep apart: the tables, the look of the cores, the battery part (which
+the classic design shows only when its key asks for it). `AmApp::wear` changes theme and design
+while the window is open. What Lumen gains, the classic design has to get too: in its own style
+if it warns or protects, else by its key alone.
+
 `--theme NAME` fixes the theme, else one picked in Setup (`theme` in `settings.json`) does.
 Otherwise the app reads `$XDG_STATE_HOME/ashd/theme` (the
 shell's current theme) at start and polls its mtime once a second; a name it does not have
 leaves the current one. Views use the roles of `theme(cx)` (documented on `Theme`), never hex
 values. The five load colours are `prism`: colour is always a load, never a state.
 
-Corners are named by role in `strict.rs`, and so is the folder the icons come from:
+Corners of Lumen are named by role in `strict.rs`, and so is the folder the icons come from:
 `ASHD_STRICT=0|1|2`, read once at the start like in the shell, picks how strict they are. 2, also
 when unset, is the look in use: 0 to 4 px, square switches and tick boxes, icons with square ends
-(`assets/icons-2`). 0 is the first Lumen look (`assets/icons`), 1 lies between (`assets/icons-1`).
+(`assets/icons-2`); the classic design has square corners of its own and `assets/icons-ash`. 0 is the first Lumen look (`assets/icons`), 1 lies between (`assets/icons-1`).
 Views never write a radius themselves, except for what is round at every level: the mark of "one
 of several" and points of light. An icon is added to all three folders; the stricter ones are the
 shell's files of the same name where it has them.

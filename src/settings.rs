@@ -242,7 +242,7 @@ pub struct Own {
     pub screens: Vec<Screen>,
     pub cpu_style: CpuStyle,
     pub bat: bool,
-    /// The preset picked last, for its button.
+    /// The preset picked last, for its button. Not swapped: it is always the classic one's.
     pub preset: usize,
 }
 
@@ -391,10 +391,13 @@ impl Settings {
         self.screen = self.screen.min(self.screens.len().saturating_sub(1));
     }
 
-    /// The classic toolbar's preset: what is on screen if that is one, else the last one picked.
-    pub fn preset(&self) -> usize {
+    /// The parts were chosen elsewhere (in the other design, by a layout): if they are one of the
+    /// presets, the classic toolbar names it. Parts switched one by one leave the name alone.
+    pub fn match_preset(&mut self) {
         let b = self.boxes;
-        PRESETS.iter().position(|p| p.1 == [b.cpu, b.mem, b.net, b.gpu, b.hist]).unwrap_or(self.classic.preset)
+        if let Some(i) = PRESETS.iter().position(|p| p.1 == [b.cpu, b.mem, b.net, b.gpu, b.hist]) {
+            self.classic.preset = i;
+        }
     }
 
     pub fn set_preset(&mut self, i: usize) {
@@ -523,15 +526,15 @@ mod tests {
     fn presets_of_the_classic_toolbar() {
         let mut s = Settings::default();
         s.use_design(Design::Classic);
-        assert_eq!(s.preset(), 0);
+        assert_eq!(s.classic.preset, 0);
         s.set_preset(1);
         assert!(s.boxes.mem && s.boxes.disk && !s.boxes.hist && !s.boxes.bat);
-        s.boxes.disk = false;
-        assert_eq!(s.preset(), 1, "the disks do not count");
         s.boxes.cpu = false;
-        assert_eq!(s.preset(), 1, "none of them: the last one");
+        s.match_preset();
+        assert_eq!(s.classic.preset, 1, "none of them: the last one");
         s.boxes = LAYOUTS[2].1;
-        assert_eq!(s.preset(), 3);
+        s.match_preset();
+        assert_eq!(s.classic.preset, 3, "the battery and the disks do not count");
     }
 
     #[test]
