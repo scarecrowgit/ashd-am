@@ -474,15 +474,16 @@ pub fn spacer() -> Div {
     div().flex_1()
 }
 
-/// A checkbox square with ✓.
+/// A tick box: with ✓ in the first look, in the stricter ones the shell's mark, a square left
+/// open in the filled box.
 pub fn check(on: bool, size: f32, cx: &App) -> Div {
     let t = theme(cx);
-    div()
-        .size(px(size))
-        .flex_none()
+    let frame = div().size(px(size)).flex_none().rounded(strict::tick()).border_color(if on { t.accent } else { t.line_3 });
+    if strict::level() > 0 {
+        return if on { frame.border(px(4.)) } else { frame.border_1() };
+    }
+    frame
         .border_1()
-        .rounded(strict::tick())
-        .border_color(if on { t.accent } else { t.line_3 })
         .bg(if on { t.accent } else { gpui::transparent_black() })
         .text_color(t.on_accent)
         .font_family(t.font_sans.clone())
