@@ -8,6 +8,7 @@ use super::kit::{self, keycap};
 use super::{AmApp, Moment};
 use crate::format;
 use crate::keymap::{Action, Modal};
+use crate::strict;
 use crate::theme::{alpha, theme};
 
 pub fn bottom_bar(app: &AmApp, m: &Moment, window: &Window, cx: &mut Context<AmApp>) -> AnyElement {
@@ -68,7 +69,7 @@ pub fn bottom_bar(app: &AmApp, m: &Moment, window: &Window, cx: &mut Context<AmA
                 .flex_none()
                 .items_center()
                 .gap(px(7.))
-                .rounded(kit::R_SM)
+                .rounded(strict::small())
                 .text_color(t.fg_muted)
                 .hover(move |s| s.text_color(strong).bg(s1))
                 .cursor_pointer()

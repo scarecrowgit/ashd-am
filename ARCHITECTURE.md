@@ -56,6 +56,7 @@ Pure (unit-tested, no display):
 | `columns.rs` | columns, orders, the default tables and what a narrow table drops; the name is always the first column |
 | `keymap.rs` | every key → `Action` per mode (main, search, dialogs and dropdowns), the help text |
 | `settings.rs` | Setup state (`$XDG_CONFIG_HOME/ashd-am/settings.json`), ranges, layouts, row density; `version` + `fix()` migrate older files |
+| `strict.rs` | the corners of the Lumen design by role, and which icons go with them (`ASHD_STRICT`) |
 | `theme.rs` | palettes from the embedded `assets/tokens.json`; state-file path |
 
 System access: `sys/process.rs` (all processes / threads; the unit of each is read once and kept, for the UNIT column), `sys/system.rs` (sensors,
@@ -143,7 +144,15 @@ shell's current theme) at start and polls its mtime once a second; a name it doe
 leaves the current one. Views use the roles of `theme(cx)` (documented on `Theme`), never hex
 values. The five load colours are `prism`: colour is always a load, never a state.
 
-Everything drawn more than once is in `app/kit.rs`: corners (`R_*`), the window's width
+Corners are named by role in `strict.rs`, and so is the folder the icons come from:
+`ASHD_STRICT=0|1|2`, read once at the start like in the shell, picks how strict they are. 2, also
+when unset, is the look in use: 0 to 4 px, square switches and tick boxes, icons with square ends
+(`assets/icons-2`). 0 is the first Lumen look (`assets/icons`), 1 lies between (`assets/icons-1`).
+Views never write a radius themselves, except for what is round at every level: the mark of "one
+of several" and points of light. An icon is added to all three folders; the stricter ones are the
+shell's files of the same name where it has them.
+
+Everything drawn more than once is in `app/kit.rs`: the window's width
 classes (`Widths`, `app.widths`), segmented controls, text / icon / bordered buttons, keycaps,
 the switch, tooltips, the light line, the lit edge of dialogs, and dropdowns. A dropdown is a
 `Modal` for which `is_menu()` holds: `keymap` moves and picks, `AmApp::menu_item` draws its

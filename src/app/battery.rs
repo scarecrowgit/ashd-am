@@ -14,6 +14,7 @@ use crate::format::{self, ClockFmt};
 use crate::keymap::Action;
 use crate::model::{BatStatus, BatteryInfo, PowerFrame, Rapl};
 use crate::power::{self, Day, Doing, Report, Usage};
+use crate::strict;
 use crate::theme::{Theme, theme};
 
 /// The report, recomputed when new samples arrive (at most every 10 s of them).
@@ -341,9 +342,9 @@ fn goes(draw: Option<f64>, r: &Rapl, cpu: f64, cx: &Context<AmApp>) -> Div {
             .min_w(px(4.))
             .h_full()
             .bg(p.color)
-            .rounded(px(1.))
-            .when(i == 0, |d| d.rounded_l(px(3.)))
-            .when(i + 1 == n, |d| d.rounded_r(px(3.)))
+            .rounded(strict::share_inner())
+            .when(i == 0, |d| d.rounded_l(strict::share_end()))
+            .when(i + 1 == n, |d| d.rounded_r(strict::share_end()))
     }));
     div().child(heading("Where does it go?", cx)).child(small(note, cx).mb(px(16.))).child(split).child(
         div().mt(px(8.)).children(parts.iter().enumerate().map(|(i, p)| {

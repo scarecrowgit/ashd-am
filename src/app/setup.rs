@@ -5,13 +5,14 @@
 //! presses the one they are on, so nothing here works with one of the two only. The pages
 //! list whatever `DISPLAY_OPTS`, `LAYOUTS`, the top line's parts and `ColId::ALL` hold.
 
-use gpui::{AnyElement, Background, ClickEvent, Context, Div, FontWeight, Hsla, IntoElement, Rgba, Stateful, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative};
+use gpui::{AnyElement, Background, ClickEvent, Context, Div, FontWeight, Hsla, IntoElement, Pixels, Rgba, Stateful, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative};
 
 use super::kit::{self, keycap, label, mono};
 use super::{AmApp, top};
 use crate::columns::{self, ColId};
 use crate::keymap::{Action, Box_};
 use crate::settings::{Boxes, CpuStyle, DISPLAY_OPTS, Density, INTERVALS, LAYOUTS};
+use crate::strict;
 use crate::theme::{self, Theme, ThemeName, alpha, theme};
 
 const PAGES: [&str; 4] = ["What it shows", "Parts and layouts", "Tables and columns", "Look"];
@@ -317,13 +318,13 @@ impl AmApp {
 const THEMES: [Option<ThemeName>; 3] = [None, Some(ThemeName::Lumen), Some(ThemeName::Ash)];
 
 /// `inner` with the ring of the arrows around it while they are on `c`.
-fn ringed(app: &AmApp, c: Ctl, radius: f32, inner: impl IntoElement, cx: &Context<AmApp>) -> Div {
+fn ringed(app: &AmApp, c: Ctl, radius: Pixels, inner: impl IntoElement, cx: &Context<AmApp>) -> Div {
     let d = div().relative().flex_none().child(inner);
     if app.setup_at != Some(c) {
         return d;
     }
     let (scroll, reveal) = (app.setup_scroll.clone(), app.setup_reveal.clone());
-    d.child(div().absolute().top(px(-4.)).left(px(-4.)).right(px(-4.)).bottom(px(-4.)).border_2().border_color(theme(cx).strong).rounded(px(radius + 4.))).child(
+    d.child(div().absolute().top(px(-4.)).left(px(-4.)).right(px(-4.)).bottom(px(-4.)).border_2().border_color(theme(cx).strong).rounded(strict::ring(radius))).child(
         // scroll it into view after a key press
         canvas(
             move |b, window, _| {
@@ -367,14 +368,14 @@ fn picker(app: &AmApp, p: Pick, h: f32, cx: &mut Context<AmApp>) -> Div {
     let t = theme(cx).clone();
     let strong = t.strong;
     let on = app.picked(p);
-    let frame = div().w_full().flex().gap(px(2.)).p(px(3.)).border_1().border_color(t.line_2).rounded(kit::R_LG).children(pick_words(p).into_iter().enumerate().map(|(i, w)| {
+    let frame = div().w_full().flex().gap(px(2.)).p(px(3.)).border_1().border_color(t.line_2).rounded(strict::control()).children(pick_words(p).into_iter().enumerate().map(|(i, w)| {
         kit::grow(div().id(gpui::SharedString::from(format!("{p:?} {i}"))), 1.)
             .min_w_0()
             .h(px(h))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(strict::segment())
             .cursor_pointer()
             .text_color(if i == on { t.strong } else { t.fg_muted })
             .when(i == on, |d| d.bg(t.line))
@@ -385,14 +386,14 @@ fn picker(app: &AmApp, p: Pick, h: f32, cx: &mut Context<AmApp>) -> Div {
                 app.pick(p, i, cx);
             }))
     }));
-    ringed(app, Ctl::Pick(p), 10., frame, cx)
+    ringed(app, Ctl::Pick(p), strict::control(), frame, cx)
 }
 
 /// A line with a switch at its right end; a click anywhere on it flips the switch.
 fn switch_row(app: &AmApp, c: Ctl, id: (&'static str, usize), h: f32, on: bool, cx: &mut Context<AmApp>, inside: impl FnOnce(Stateful<Div>) -> Stateful<Div>) -> Stateful<Div> {
     let line = theme(cx).line;
     let row = div().id(id).h(px(h)).flex().items_center().gap(px(12.)).border_b_1().border_color(line).cursor_pointer();
-    let switch = ringed(app, c, 10., kit::toggle(on, cx), cx);
+    let switch = ringed(app, c, strict::track(), kit::toggle(on, cx), cx);
     inside(row).child(switch).on_click(on_press(c, cx))
 }
 
@@ -542,7 +543,7 @@ fn parts(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
             kit::grow(div().id(("layout", i)), 1.)
                 .min_w_0()
                 .cursor_pointer()
-                .child(ringed(app, Ctl::Layout(i), 2., picture, cx))
+                .child(ringed(app, Ctl::Layout(i), strict::bare(), picture, cx))
                 // a narrow window gives the longer names two lines
                 .child(div().mt(px(8.)).when(app.widths.narrow, |d| d.h(px(36.))).text_size(px(13.)).line_height(px(18.)).child(*name))
                 .child(mono(format!("Ctrl+{}", i + 1), 12., cx).line_height(px(16.)).text_color(t.subtle))
@@ -592,23 +593,23 @@ fn tables(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
                 .px(px(12.))
                 .flex()
                 .items_center()
-                .rounded(kit::R_MD)
+                .rounded(strict::button())
                 .cursor_pointer()
                 .when(on, |d| d.bg(t.line))
                 .hover(move |s| s.bg(l1).text_color(strong))
                 .child(kit::clipped(s.name.clone(), if on { t.strong } else { t.fg }).flex_1().text_size(px(14.)).line_height(px(21.)))
                 .on_click(on_press(Ctl::Table(i), cx));
-            ringed(app, Ctl::Table(i), 8., item, cx).ml(px(-12.))
+            ringed(app, Ctl::Table(i), strict::button(), item, cx).ml(px(-12.))
         })
         .collect();
     let new = kit::button("new-table", "New table", false, cx).w_full().h(px(32.)).on_click(on_press(Ctl::NewTable, cx));
     let left = div()
         .child(label("Tables", cx).line_height(px(15.)).mb(px(8.)))
         .children(names)
-        .child(ringed(app, Ctl::NewTable, 8., new, cx).mt(px(12.)))
+        .child(ringed(app, Ctl::NewTable, strict::button(), new, cx).mt(px(12.)))
         .when(app.s.screens.len() > 1, |d| {
             let link = kit::link("remove-table", "Remove this one", cx).on_click(on_press(Ctl::RemoveTable, cx));
-            d.child(div().mt(px(14.)).flex().child(ringed(app, Ctl::RemoveTable, 2., link, cx)))
+            d.child(div().mt(px(14.)).flex().child(ringed(app, Ctl::RemoveTable, strict::bare(), link, cx)))
         });
 
     let all = listed(&cols);
@@ -640,7 +641,7 @@ fn tables(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
                     .items_center()
                     .gap(px(8.))
                     .cursor_pointer()
-                    .child(ringed(app, Ctl::Column(c), 4., kit::check(on, 15., cx), cx))
+                    .child(ringed(app, Ctl::Column(c), strict::tick(), kit::check(on, 15., cx), cx))
                     .child(mono(c.def().header, 12., cx).w(px(62.)).flex_none().text_color(t.fg))
                     .child(kit::clipped(about(c), t.subtle).flex_1().text_size(px(13.)).line_height(px(20.)))
                     .on_click(on_press(Ctl::Column(c), cx)),
@@ -724,7 +725,7 @@ fn look(app: &AmApp, cx: &mut Context<AmApp>) -> Div {
         .child(text13("Theme").w(px(if app.widths.tiny { 80. } else { 150. })).flex_none())
         .child(div().flex_1().text_size(px(14.)).line_height(px(21.)).font_weight(FontWeight::MEDIUM).text_color(t.strong).child(t.name.title()))
         .child(text13(note_text).text_color(t.subtle))
-        .child(ringed(app, Ctl::Theme, 8., change, cx).children(away).children(menu));
+        .child(ringed(app, Ctl::Theme, strict::button(), change, cx).children(away).children(menu));
 
     let names = ["Processor", "Memory", "Network", "Graphics", "Disks"];
     let colours = names.into_iter().zip(t.prism).chain([("Your process", t.strong)]);

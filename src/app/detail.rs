@@ -17,6 +17,7 @@ use super::{AmApp, Moment};
 use crate::format;
 use crate::keymap::{Action, DetailTab, Modal};
 use crate::model::{IoPrio, Kind, ProcRow};
+use crate::strict;
 use crate::sys::act;
 use crate::sys::inspect::{self, Facts};
 use crate::table;
@@ -959,7 +960,7 @@ fn cores(app: &AmApp, m: &Moment, pid: u32, cx: &mut Context<AmApp>) -> AnyEleme
                             .justify_center()
                             .border_1()
                             .border_color(if on { t.subtle } else { t.line })
-                            .rounded(kit::R_SM)
+                            .rounded(strict::small())
                             .when(on, |d| d.bg(t.line))
                             .font_family(t.font_mono.clone())
                             .text_size(px(12.))
@@ -1058,7 +1059,7 @@ fn disk(app: &AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> AnyEle
     let levels = (cur.class != 3).then(|| {
         div()
             .child(div().flex().justify_between().mt(px(16.)).mb(px(6.)).child(small("Level", t.fg_muted, cx)).child(small("0 goes first", t.subtle, cx)))
-            .child(div().flex().p(px(3.)).gap(px(2.)).border_1().border_color(t.line_2).rounded(kit::R_LG).children((0u8..8).map(|l| {
+            .child(div().flex().p(px(3.)).gap(px(2.)).border_1().border_color(t.line_2).rounded(strict::control()).children((0u8..8).map(|l| {
                 let on = cur.level == l;
                 let f = set(IoPrio { class: cur.class, level: l });
                 let strong = t.strong;
@@ -1069,7 +1070,7 @@ fn disk(app: &AmApp, m: &Moment, r: &ProcRow, cx: &mut Context<AmApp>) -> AnyEle
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(7.))
+                    .rounded(strict::segment())
                     .when(on, |d| d.bg(t.line))
                     .font_family(t.font_mono.clone())
                     .text_size(px(12.))

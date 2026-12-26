@@ -9,7 +9,8 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        Ok(Self::get(path).map(|f| f.data))
+        let strict = crate::strict::icon_file(path);
+        Ok(Self::get(strict.as_deref().unwrap_or(path)).map(|f| f.data))
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {

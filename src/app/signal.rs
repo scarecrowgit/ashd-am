@@ -8,6 +8,7 @@ use super::kit::{self, mono};
 use super::{AmApp, Moment};
 use crate::keymap::Action;
 use crate::model::{Key, Kind, ProcRow, Snapshot};
+use crate::strict;
 use crate::sys::act::{self, Outcome, SIGNALS};
 use crate::table;
 use crate::theme::theme;
@@ -309,7 +310,7 @@ fn numbered(sig: i32, on: bool, cx: &mut Context<AmApp>) -> Stateful<Div> {
         .items_center()
         .border_1()
         .border_color(if on { t.subtle } else { gpui::transparent_black() })
-        .rounded(kit::R_SM)
+        .rounded(strict::small())
         .cursor_pointer()
         .text_color(if on { t.strong } else { t.fg_muted })
         .when(on, |d| d.bg(t.line))
@@ -353,7 +354,7 @@ pub fn view(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> AnyElement {
             .child(kit::toggle(stop.deep, cx))
             .on_click(cx.listener(|app, _, w, cx| app.apply(Action::SigDeep, w, cx)))
     });
-    let big = |b: Stateful<Div>| b.h(px(40.)).px(px(16.)).rounded(kit::R_LG).text_size(px(14.));
+    let big = |b: Stateful<Div>| b.h(px(40.)).px(px(16.)).rounded(strict::control()).text_size(px(14.));
     let send = big(kit::button("send", format!("Send {}", shown(app.sig)), true, cx));
     let send = if ready {
         send.on_click(cx.listener(|app, _, w, cx| app.apply(Action::ModalPick, w, cx)))

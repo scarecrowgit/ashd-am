@@ -11,6 +11,7 @@ mod power;
 mod sampler;
 mod settings;
 mod store;
+mod strict;
 mod sys;
 mod table;
 mod theme;

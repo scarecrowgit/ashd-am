@@ -1,18 +1,13 @@
 //! Small building blocks matching the mock's recurring styles.
 
 use gpui::{
-    AnyElement, AnyView, App, Background, BorderStyle, Bounds, ContentMask, Context, Deferred, Div, ElementId, FontWeight, Hsla, Pixels, SharedString, Stateful, Svg, TextRun, Window,
+    AnyElement, AnyView, App, Background, BorderStyle, Bounds, ContentMask, Context, Deferred, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Svg, TextRun, Window,
     canvas, deferred, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative, size, svg,
 };
 
 use crate::format::one_line;
+use crate::strict;
 use crate::theme::{alpha, theme};
-
-/// Corners: small controls and keycaps, buttons, menus, cards.
-pub const R_SM: Pixels = px(5.);
-pub const R_MD: Pixels = px(8.);
-pub const R_LG: Pixels = px(10.);
-pub const R_XL: Pixels = px(14.);
 
 /// How the window's width changes the layout: `wide` ≥ 1500, `mid` ≤ 1100, `narrow` ≤ 860
 /// (one column), `tiny` ≤ 640.
@@ -127,12 +122,12 @@ pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {
 /// Keycap: mono 11/18, hairline border.
 pub fn keycap(text: impl Into<SharedString>, cx: &App) -> Div {
     let t = theme(cx);
-    mono(text, 11., cx).line_height(px(18.)).px(px(6.)).flex_none().border_1().border_color(t.line_2).rounded(R_SM).text_color(t.subtle)
+    mono(text, 11., cx).line_height(px(18.)).px(px(6.)).flex_none().border_1().border_color(t.line_2).rounded(strict::key()).text_color(t.subtle)
 }
 
 /// The frame of a segmented control; fill it with [`seg_button`] / [`seg_icon`].
 pub fn seg(cx: &App) -> Div {
-    div().h(px(32.)).p(px(2.)).flex().flex_none().items_center().gap(px(1.)).border_1().border_color(theme(cx).line_2).rounded(R_MD)
+    div().h(px(32.)).p(px(2.)).flex().flex_none().items_center().gap(px(1.)).border_1().border_color(theme(cx).line_2).rounded(strict::button())
 }
 
 fn seg_cell(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
@@ -146,7 +141,7 @@ fn seg_cell(id: impl Into<ElementId>, on: bool, cx: &App) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(strict::small_segment())
         .text_size(px(13.))
         .whitespace_nowrap()
         .cursor_pointer()
@@ -197,7 +192,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, size: f32, on: 
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(R_MD)
+        .rounded(strict::button())
         .cursor_pointer()
         .when(on, |d| d.bg(t.line))
         .when(!on, |d| d.hover(move |s| s.bg(s1)))
@@ -217,7 +212,7 @@ pub fn text_button(id: impl Into<ElementId>, on: bool, set: bool, cx: &App) -> S
         .flex_none()
         .items_center()
         .gap(px(3.))
-        .rounded(R_SM)
+        .rounded(strict::small())
         .text_size(px(13.))
         .whitespace_nowrap()
         .cursor_pointer()
@@ -264,7 +259,7 @@ pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, primary: 
         .justify_center()
         .gap(px(7.))
         .border_1()
-        .rounded(R_MD)
+        .rounded(strict::button())
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(13.))
         .whitespace_nowrap()
@@ -283,10 +278,10 @@ pub fn toggle(on: bool, cx: &App) -> Div {
         .p(px(2.))
         .flex()
         .flex_none()
-        .rounded(px(10.))
+        .rounded(strict::track())
         .bg(if on { t.strong } else { t.line_2 })
         .when(on, |d| d.justify_end())
-        .child(div().size(px(16.)).rounded(px(8.)).bg(if on { t.bg } else { t.subtle }))
+        .child(div().size(px(16.)).rounded(strict::knob()).bg(if on { t.bg } else { t.subtle }))
 }
 
 /// A dropdown: `items` in a card, painted over everything. Put it into the `relative()`
@@ -302,7 +297,7 @@ pub fn menu(width: f32, place: impl FnOnce(Div) -> Div, items: Vec<AnyElement>, 
         .bg(t.surface)
         .border_1()
         .border_color(t.line_2)
-        .rounded(R_LG)
+        .rounded(strict::menu())
         .occlude()
         .child(div().id("menu").flex().flex_col().max_h(px(460.)).overflow_y_scroll().children(items));
     deferred(place(card)).with_priority(2)
@@ -320,7 +315,7 @@ pub fn menu_item(id: impl Into<ElementId>, text: impl Into<SharedString>, note: 
         .flex_none()
         .items_center()
         .gap(px(10.))
-        .rounded(R_MD)
+        .rounded(strict::button())
         .text_size(px(13.))
         .whitespace_nowrap()
         .cursor_pointer()
@@ -347,7 +342,7 @@ impl Render for Tip {
             .bg(t.surface)
             .border_1()
             .border_color(t.line_2)
-            .rounded(R_SM)
+            .rounded(strict::small())
             .font_family(t.font_sans.clone())
             .text_size(px(12.))
             .line_height(px(16.))
@@ -402,7 +397,7 @@ impl Render for LongTip {
             .bg(t.surface)
             .border_1()
             .border_color(t.line_2)
-            .rounded(R_SM)
+            .rounded(strict::small())
             .font_family(t.font_mono.clone())
             .text_size(px(12.))
             .line_height(px(17.))
@@ -418,7 +413,7 @@ pub fn long_tooltip(text: impl Into<SharedString>, cx: &mut App) -> AnyView {
 }
 
 /// The lit top edge of a dialog card: its border turns white at the top and fades out within
-/// 90 px. A sibling over the card in a `relative()` wrapper of its size (corners `R_XL`).
+/// 90 px. A sibling over the card in a `relative()` wrapper of its size (the corners of a dialog).
 pub fn lit_edge(cx: &App) -> impl IntoElement {
     let strong = theme(cx).strong;
     canvas(
@@ -432,7 +427,7 @@ pub fn lit_edge(cx: &App) -> impl IntoElement {
                 let band = Bounds { origin: point(b.origin.x, b.origin.y + px(y)), size: size(b.size.width, px(h)) };
                 let color = alpha(strong, fall(y + h / 2.0).clamp(0.0, 1.0));
                 window.with_content_mask(Some(ContentMask { bounds: band }), |w| {
-                    w.paint_quad(quad(b, R_XL, gpui::transparent_black(), px(1.), color, BorderStyle::Solid));
+                    w.paint_quad(quad(b, strict::dialog(), gpui::transparent_black(), px(1.), color, BorderStyle::Solid));
                 });
                 y += h;
             }
@@ -464,7 +459,7 @@ pub fn bar(frac: f32, h: f32, color: Hsla, cx: &App) -> Div {
 /// fit goes into a scrolling child.
 pub fn dialog_card(width: f32, cx: &App) -> Div {
     let t = theme(cx);
-    div().w(px(width)).min_w_0().flex().flex_col().bg(t.surface).border_1().border_color(t.line_2).rounded(R_XL).overflow_hidden().occlude()
+    div().w(px(width)).min_w_0().flex().flex_col().bg(t.surface).border_1().border_color(t.line_2).rounded(strict::dialog()).overflow_hidden().occlude()
 }
 
 /// Set an arbitrary flex-grow with basis 0 (GPUI only has flex_1/flex_grow()=1).
@@ -486,7 +481,7 @@ pub fn check(on: bool, size: f32, cx: &App) -> Div {
         .size(px(size))
         .flex_none()
         .border_1()
-        .rounded(px(4.))
+        .rounded(strict::tick())
         .border_color(if on { t.accent } else { t.line_3 })
         .bg(if on { t.accent } else { gpui::transparent_black() })
         .text_color(t.on_accent)
