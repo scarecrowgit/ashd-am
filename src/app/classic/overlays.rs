@@ -201,13 +201,14 @@ fn kill(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
         }
         cols = cols.child(col);
     }
-    let hint = if m.live {
-        "signals go to the live process".to_string()
-    } else if ready {
-        format!("you are looking at {} — sending jumps to now", crate::format::clock(m.t, app.s.range.clock()))
-    } else {
+    let hint = if !ready {
         "nothing is sent".to_string()
+    } else if m.live {
+        "signals go to the live process".to_string()
+    } else {
+        format!("you are looking at {} — sending jumps to now", crate::format::clock(m.t, app.s.range.clock()))
     };
+    let hint = if ready { format!("{hint}. Tagged processes all get the signal.") } else { hint };
     // it warns: a target that has ended or takes no signals
     let warning = (app.stop.left(snap) < app.stop.targets.len()).then(|| app.stop.text(snap));
     let deep = app.stop.deep.then(|| format!("and the {} it started", app.stop.kids.len()));
@@ -232,7 +233,7 @@ fn kill(app: &AmApp, m: &Moment, cx: &mut Context<AmApp>) -> Div {
                 .children(deep.map(|s| mono(s, 11.5, cx).text_color(t.accent))),
         )
         .children(warning.map(|w| div().font_family(t.font_sans.clone()).text_size(px(11.)).text_color(t.warn).child(w)))
-        .child(div().font_family(t.font_sans.clone()).text_size(px(11.)).text_color(t.fg_muted).child(format!("{hint}. Tagged processes all get the signal.")))
+        .child(div().font_family(t.font_sans.clone()).text_size(px(11.)).text_color(t.fg_muted).child(hint))
         .child(kit::spacer())
         .child(
             div()
