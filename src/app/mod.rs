@@ -4,6 +4,7 @@
 
 mod battery;
 mod charts;
+mod classic;
 mod detail;
 mod keys;
 mod kit;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Bounds, Context, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*};
 
-use crate::columns::{self, ColId, ORDERS};
+use crate::columns::{ColId, ORDERS};
 use crate::history::{Blank, History, ProcSeries, SysSeries, Window as TimeWindow};
 use crate::keymap::{self, Action, Box_, DetailTab, Modal, Mode};
 use crate::model::{Event, Key, Kind, PowerFrame, ProcRow, Snapshot, SysFrame};
@@ -33,7 +34,7 @@ use crate::settings::{LAYOUTS, RangeKind, Settings};
 use crate::sys::act::{self, Outcome, Strace};
 use crate::sys::inspect::{self, Inspect};
 use crate::table::{self, Filter, VisRow};
-use crate::theme::{self, Theme, ThemeName};
+use crate::theme::{self, Design, Theme, ThemeName};
 
 /// Everything the regions need about the moment on screen.
 pub struct Moment {
@@ -220,6 +221,8 @@ pub struct AmApp {
     reveal: bool,
     pub chart_probe: Probe,
     pub chart_w: Rc<Cell<f32>>,
+    /// The scrubber of the classic design.
+    slider_probe: Probe,
     // history: the pointer drags the time cursor; the stretches without data (charts.rs)
     pub time_drag: Rc<Cell<bool>>,
     blanks: charts::BlanksCache,
@@ -246,11 +249,12 @@ pub struct AmApp {
 
 impl AmApp {
     pub fn new(theme_forced: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let s = Settings::load();
+        let mut s = Settings::load();
         // a theme picked in Setup, unless the command line names one
         if let Some(name) = s.own_theme().filter(|_| !theme_forced) {
             cx.set_global(Theme::resolved(name, cx));
         }
+        s.use_design(theme::theme(cx).name.design());
         let hist = Arc::new(RwLock::new(History::new()));
         let (tx, rx) = smol::channel::bounded::<Arc<Snapshot>>(2);
         let cmd = sampler::spawn(hist.clone(), Some(tx), Duration::from_millis(s.interval_ms));
@@ -341,6 +345,7 @@ impl AmApp {
             reveal: true,
             chart_probe: Rc::new(Cell::new(None)),
             chart_w: Rc::new(Cell::new(1160.0)),
+            slider_probe: Rc::new(Cell::new(None)),
             time_drag: Rc::new(Cell::new(false)),
             blanks: Default::default(),
             dying: Vec::new(),
@@ -413,13 +418,43 @@ impl AmApp {
             && let Some(name) = ThemeName::from_label(&text)
             && theme::theme(cx).name != name
         {
-            cx.set_global(Theme::resolved(name, cx));
-            cx.notify();
+            self.wear(name, cx);
         }
     }
 
-    pub fn set_theme(&mut self, name: ThemeName, cx: &mut Context<Self>) {
+    /// Another theme, and with it maybe the other design: what is chosen, open and typed stays.
+    fn wear(&mut self, name: ThemeName, cx: &mut Context<Self>) {
         cx.set_global(Theme::resolved(name, cx));
+        cx.notify();
+        if self.s.design() == name.design() {
+            return;
+        }
+        self.s.use_design(name.design());
+        // the places of the arrows and the lines of the order menu are not the same
+        (self.setup_at, self.setup_menu) = (None, false);
+        match self.modal {
+            Some(Modal::Sort) => self.mi = self.sort_line(),
+            Some(Modal::Layout | Modal::Iface) => self.modal = None,
+            _ => {}
+        }
+        self.setup_screen = self.setup_screen.min(self.s.screens.len() - 1);
+        self.hover = None;
+        self.reveal = true;
+    }
+
+    /// Drawn as before Lumen (`classic`).
+    fn is_classic(&self) -> bool {
+        self.s.design() == Design::Classic
+    }
+
+    /// Where the order is in the open menu.
+    fn sort_line(&self) -> usize {
+        let place = if self.is_classic() { self.s.cols().iter().position(|c| *c == self.s.sort) } else { ORDERS.iter().position(|o| o.0 == self.s.sort) };
+        place.unwrap_or(NOWHERE)
+    }
+
+    pub fn set_theme(&mut self, name: ThemeName, cx: &mut Context<Self>) {
+        self.wear(name, cx);
         // Picking one by hand wins over the shell's state file until it changes again.
         self.theme_forced = false;
         let path = theme::state_file();
@@ -736,6 +771,9 @@ impl AmApp {
     }
 
     fn apply_with(&mut self, a: Action, m: &Moment, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_classic() && classic::act(self, &a, cx) {
+            return;
+        }
         let gone = self.chosen.as_ref().filter(|_| m.ended.is_some()).map(|c| c.at);
         let line = |d: isize| line_from(m.sel, gone, d);
         let cols: Vec<ColId> = self.s.cols().to_vec();
@@ -787,7 +825,7 @@ impl AmApp {
             }
             Action::SortMenu => {
                 self.side_open = false;
-                self.mi = ORDERS.iter().position(|o| o.0 == self.s.sort).unwrap_or(NOWHERE);
+                self.mi = self.sort_line();
                 self.open_modal(Modal::Sort);
             }
             Action::Battery => {
@@ -1090,9 +1128,6 @@ impl AmApp {
     }
 
     pub fn screens_changed(&mut self, cx: &mut Context<Self>) {
-        for sc in &mut self.s.screens {
-            columns::normalize(&mut sc.cols);
-        }
         self.s.fix();
         self.save_settings(cx);
         cx.notify();
@@ -1229,7 +1264,8 @@ impl Render for AmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::theme(cx).clone();
         self.win_w = f32::from(window.viewport_size().width);
-        self.widths = kit::Widths::of(self.win_w);
+        // the classic design is drawn one way at every width
+        self.widths = kit::Widths::of(if self.is_classic() { classic::WIDTH } else { self.win_w });
         // only a narrow window shows the panel instead of the list
         self.side_open &= self.widths.narrow;
         let m = self.moment();
@@ -1259,6 +1295,9 @@ impl Render for AmApp {
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
             .overflow_hidden();
+        if self.is_classic() {
+            return classic::render(self, root, m, window, cx);
+        }
         // its view takes the whole window
         if self.modal == Some(Modal::Battery) {
             if self.has_battery() {

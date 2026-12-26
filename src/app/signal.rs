@@ -38,7 +38,7 @@ fn shown(sig: i32) -> &'static str {
 /// process that got the same number is never taken for it.
 pub struct Target {
     pub pid: u32,
-    name: String,
+    pub(super) name: String,
     key: Key,
     /// Start time in clock ticks since boot, `None` when it had already ended.
     start: Option<u64>,
@@ -87,7 +87,7 @@ impl Target {
 pub struct Stop {
     pub targets: Vec<Target>,
     /// Everything a single target started, and what that started.
-    kids: Vec<Target>,
+    pub(super) kids: Vec<Target>,
     /// "Also what it started".
     pub deep: bool,
 }
@@ -129,17 +129,17 @@ impl Stop {
     }
 
     /// How many of the targets are left that would take a signal.
-    fn left(&self, snap: Option<&Snapshot>) -> usize {
+    pub(super) fn left(&self, snap: Option<&Snapshot>) -> usize {
         self.targets.iter().filter(|t| !t.kernel && t.alive(snap)).count()
     }
 
     /// Something is left to stop: the button works, and so does Enter. What the target had
     /// started does not count, it is only signalled along with it.
-    fn any(&self, snap: Option<&Snapshot>) -> bool {
+    pub(super) fn any(&self, snap: Option<&Snapshot>) -> bool {
         self.left(snap) > 0
     }
 
-    fn text(&self, snap: Option<&Snapshot>) -> String {
+    pub(super) fn text(&self, snap: Option<&Snapshot>) -> String {
         if let [one] = &self.targets[..] {
             return if !one.alive(snap) {
                 let on = if self.kids.iter().any(|k| k.alive(snap)) { " What it started goes on." } else { "" };

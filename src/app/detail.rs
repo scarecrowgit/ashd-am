@@ -31,7 +31,7 @@ const KIDS: usize = 5;
 /// What the panel keeps between frames.
 #[derive(Default)]
 pub struct Panel {
-    facts: Option<Facts>,
+    pub(super) facts: Option<Facts>,
     facts_at: Option<(u32, Instant)>,
     facts_task: Option<Task<()>>,
     /// The list of calls; it stays at its end unless someone scrolled up.
@@ -73,7 +73,7 @@ pub fn sync(app: &mut AmApp, m: &Moment, cx: &mut Context<AmApp>) {
 
 /// Choose a process from the panel: open the branches it sits in, and drop a search or a user
 /// filter that hides it.
-fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
+pub(super) fn go_to(app: &mut AmApp, pid: u32, cx: &mut Context<AmApp>) {
     let before = (app.sel, app.chosen.take());
     let m = app.moment();
     for p in table::ancestors(&m.rows, pid) {
@@ -198,7 +198,7 @@ fn argument_text(r: &ProcRow) -> String {
 }
 
 /// The name of a process that is not among the rows of the moment.
-fn name_of(app: &AmApp, m: &Moment, pid: u32) -> String {
+pub(super) fn name_of(app: &AmApp, m: &Moment, pid: u32) -> String {
     let live = m.snap.as_ref().and_then(|s| s.procs.iter().find(|r| r.pid == pid)).map(|r| r.name.to_string());
     let chosen = app.chosen.as_ref().filter(|c| c.row.pid == pid).map(|c| c.row.name.to_string());
     let past = || {
@@ -220,7 +220,7 @@ fn ended(app: &AmApp, m: &Moment, r: &ProcRow) -> Option<f64> {
 }
 
 /// What the kernel tells only about one's own processes (disk traffic, graphics).
-fn can_know(m: &Moment, r: &ProcRow) -> bool {
+pub(super) fn can_know(m: &Moment, r: &ProcRow) -> bool {
     m.snap.as_ref().is_none_or(|s| s.machine.me_uid == 0 || s.machine.me_uid == r.uid)
 }
 
@@ -614,7 +614,7 @@ fn info(app: &mut AmApp, m: &Moment, r: &ProcRow, end: Option<f64>, cx: &mut Con
 }
 
 /// The share of time it waited for the disk, if the kernel counts it.
-fn waits(r: &ProcRow, counted: bool) -> String {
+pub(super) fn waits(r: &ProcRow, counted: bool) -> String {
     if counted || r.iowait > 0.0 { format!("{:.1}%", r.iowait) } else { "—".into() }
 }
 

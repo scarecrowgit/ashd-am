@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::columns::{ColId, Screen, default_screens, migrate_screens, normalize};
+use crate::columns::{self, ColId, Screen, default_screens, migrate_screens, normalize, normalize_last};
 use crate::format::ClockFmt;
+use crate::theme::Design;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeKind {
@@ -224,6 +225,33 @@ pub const LAYOUTS: [(&str, Boxes); 4] = [
     ("Only processes", Boxes { cpu: false, mem: false, net: false, gpu: false, hist: false, bat: false, disk: false }),
 ];
 
+/// The presets of the classic design's toolbar. Its disks are lines of the memory box: a preset
+/// always has them, and they do not count when one is recognised (nor does the battery).
+pub const PRESETS: [(&str, [bool; 5]); 4] = [
+    ("all", [true, true, true, true, true]),
+    ("cpu+mem", [true, true, false, false, false]),
+    ("proc only", [false, false, false, false, false]),
+    ("history+proc", [false, false, false, false, true]),
+];
+
+/// What the two designs keep apart (no tables: a file that does not know them yet): their tables are not the same, nor what the cores look like,
+/// and the classic one shows the battery only when asked.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Own {
+    pub screens: Vec<Screen>,
+    pub cpu_style: CpuStyle,
+    pub bat: bool,
+    /// The preset picked last, for its button.
+    pub preset: usize,
+}
+
+impl Default for Own {
+    fn default() -> Self {
+        Own { screens: Vec::new(), cpu_style: CpuStyle::Bar, bat: false, preset: 0 }
+    }
+}
+
 /// How tall the rows of the process list are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -270,6 +298,12 @@ pub struct Settings {
     pub screen: usize,
     pub sort: ColId,
     pub invert: bool,
+    /// In the file the classic design's. In memory that of the design not on screen
+    /// ([`Settings::use_design`] swaps them), so that nobody else has to ask which one it is.
+    #[serde(default = "Own::default")]
+    pub classic: Own,
+    #[serde(skip)]
+    design: Design,
 }
 
 impl Default for Settings {
@@ -288,6 +322,8 @@ impl Default for Settings {
             screen: 0,
             sort: ColId::Cpu,
             invert: false,
+            classic: Own { screens: columns::classic_screens(), ..Own::default() },
+            design: Design::Lumen,
         }
     }
 }
@@ -307,6 +343,8 @@ impl Settings {
     /// Bring an older file up to date and repair anything a hand edit could break.
     pub fn fix(&mut self) {
         if self.version < 1 {
+            // the file is the classic design's own
+            self.classic = Own { screens: self.screens.clone(), cpu_style: self.cpu_style, ..Own::default() };
             migrate_screens(&mut self.screens);
             // bars were only what it started with
             if self.cpu_style == CpuStyle::Bar {
@@ -314,15 +352,62 @@ impl Settings {
             }
         }
         self.version = VERSION;
+        let (on, screen) = (self.design, self.screen);
+        self.use_design(Design::Lumen);
         if self.screens.is_empty() {
             self.screens = default_screens();
         }
         for sc in &mut self.screens {
             normalize(&mut sc.cols);
         }
+        if self.classic.screens.is_empty() {
+            self.classic.screens = columns::to_classic(&self.screens);
+        }
+        for sc in &mut self.classic.screens {
+            normalize_last(&mut sc.cols);
+        }
+        self.classic.preset %= PRESETS.len();
+        self.use_design(on);
+        self.screen = screen;
         self.screen = self.screen.min(self.screens.len() - 1);
         if !INTERVALS.contains(&self.interval_ms) {
             self.interval_ms = 1000;
+        }
+    }
+
+    pub fn design(&self) -> Design {
+        self.design
+    }
+
+    /// Take the tables, the look of the cores and the battery part of a design.
+    pub fn use_design(&mut self, d: Design) {
+        if self.design == d {
+            return;
+        }
+        self.design = d;
+        std::mem::swap(&mut self.screens, &mut self.classic.screens);
+        std::mem::swap(&mut self.cpu_style, &mut self.classic.cpu_style);
+        std::mem::swap(&mut self.boxes.bat, &mut self.classic.bat);
+        self.screen = self.screen.min(self.screens.len().saturating_sub(1));
+    }
+
+    /// The classic toolbar's preset: what is on screen if that is one, else the last one picked.
+    pub fn preset(&self) -> usize {
+        let b = self.boxes;
+        PRESETS.iter().position(|p| p.1 == [b.cpu, b.mem, b.net, b.gpu, b.hist]).unwrap_or(self.classic.preset)
+    }
+
+    pub fn set_preset(&mut self, i: usize) {
+        self.classic.preset = i % PRESETS.len();
+        let [cpu, mem, net, gpu, hist] = PRESETS[self.classic.preset].1;
+        self.boxes = Boxes { cpu, mem, net, gpu, hist, disk: true, bat: self.boxes.bat };
+    }
+
+    /// The template for a new table of this design.
+    pub fn new_table(&self, n: usize) -> Screen {
+        match self.design {
+            Design::Lumen => columns::new_screen(n),
+            Design::Classic => Screen { name: format!("Screen {n}"), cols: vec![ColId::Pid, ColId::User, ColId::Cpu, ColId::Mem, ColId::Gpu, ColId::Net, ColId::Cmd] },
         }
     }
 
@@ -338,6 +423,11 @@ impl Settings {
     }
 
     pub fn to_json(&self) -> String {
+        if self.design == Design::Classic {
+            let mut s = self.clone();
+            s.use_design(Design::Lumen);
+            return s.to_json();
+        }
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
@@ -354,6 +444,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::classic_screens;
 
     #[test]
     fn round_trip_and_repair() {
@@ -397,6 +488,50 @@ mod tests {
         let mut again: Settings = serde_json::from_str(&s.to_json()).unwrap();
         again.fix();
         assert_eq!(again.screens, s.screens);
+    }
+
+    #[test]
+    fn each_design_keeps_its_own_tables() {
+        // Lumen's file: the classic design starts with its own two tables, bars and no battery
+        let mut s: Settings = serde_json::from_str(r#"{"version": 1, "screen": 2, "cpu_style": "graph"}"#).unwrap();
+        s.screens.push(Screen { name: "Mine".into(), cols: vec![ColId::Cmd, ColId::Pid] });
+        s.fix();
+        let lumen = s.clone();
+        s.use_design(Design::Classic);
+        assert_eq!(s.screens[..2], classic_screens()[..]);
+        assert_eq!((&s.screens[2].cols[..], s.cpu_style, s.boxes.bat, s.screen), (&[ColId::Pid, ColId::Cmd][..], CpuStyle::Bar, false, 2));
+        // repaired and saved while the classic one is on, the file stays Lumen's
+        s.screens[0].cols = vec![ColId::Cmd, ColId::Cpu];
+        s.fix();
+        assert_eq!(s.screens[0].cols, [ColId::Cpu, ColId::Cmd]);
+        let mut back: Settings = serde_json::from_str(&s.to_json()).unwrap();
+        back.fix();
+        assert_eq!((back.design(), &back.screens, back.cpu_style, back.boxes), (Design::Lumen, &lumen.screens, CpuStyle::Graph, lumen.boxes));
+        back.use_design(Design::Classic);
+        assert_eq!(back.screens, s.screens);
+    }
+
+    #[test]
+    fn a_file_from_before_lumen_is_the_classic_design_s_own() {
+        let mut s: Settings = serde_json::from_str(r#"{"cpu_style": "text", "screens": [{"name": "Main", "cols": ["cpu","pid","cmd"]}]}"#).unwrap();
+        s.fix();
+        s.use_design(Design::Classic);
+        assert_eq!((&s.screens[0].cols[..], s.cpu_style), (&[ColId::Cpu, ColId::Pid, ColId::Cmd][..], CpuStyle::Text));
+    }
+
+    #[test]
+    fn presets_of_the_classic_toolbar() {
+        let mut s = Settings::default();
+        s.use_design(Design::Classic);
+        assert_eq!(s.preset(), 0);
+        s.set_preset(1);
+        assert!(s.boxes.mem && s.boxes.disk && !s.boxes.hist && !s.boxes.bat);
+        s.boxes.disk = false;
+        assert_eq!(s.preset(), 1, "the disks do not count");
+        s.boxes.cpu = false;
+        assert_eq!(s.preset(), 1, "none of them: the last one");
+        s.boxes = LAYOUTS[2].1;
+        assert_eq!(s.preset(), 3);
     }
 
     #[test]

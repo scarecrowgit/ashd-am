@@ -37,7 +37,7 @@ impl Widths {
 }
 
 /// `text` fit for one line, see [`one_line`].
-fn single(text: impl Into<SharedString>) -> SharedString {
+pub(super) fn single(text: impl Into<SharedString>) -> SharedString {
     let text: SharedString = text.into();
     match one_line(&text) {
         std::borrow::Cow::Owned(s) => s.into(),

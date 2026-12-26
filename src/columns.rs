@@ -295,6 +295,38 @@ pub fn fit(cols: &[ColId], avail: f32) -> Vec<ColId> {
     out
 }
 
+/// The tables of the classic design, the command last.
+pub fn classic_screens() -> Vec<Screen> {
+    use ColId::*;
+    vec![
+        Screen { name: "Main".into(), cols: vec![Pid, User, Pri, Ni, Virt, Res, Shr, S, Cpu, Graph, Mem, Time, Cmd] },
+        Screen { name: "I/O".into(), cols: vec![Pid, User, Iop, IoRate, IoRead, IoWrite, IoWait, Cmd] },
+    ]
+}
+
+/// Lumen's tables for the classic design: its own two for those nobody changed, the others with
+/// the command last.
+pub fn to_classic(screens: &[Screen]) -> Vec<Screen> {
+    let (new, old) = (default_screens(), classic_screens());
+    screens
+        .iter()
+        .map(|s| match new.iter().position(|n| n == s) {
+            Some(i) => old[i].clone(),
+            None => {
+                let mut s = s.clone();
+                normalize_last(&mut s.cols);
+                s
+            }
+        })
+        .collect()
+}
+
+/// [`normalize`] for the classic design: the command is the last column.
+pub fn normalize_last(cols: &mut Vec<ColId>) {
+    normalize(cols);
+    cols.rotate_left(1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

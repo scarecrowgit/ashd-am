@@ -9,6 +9,15 @@ use serde_json::Value;
 
 const TOKENS: &str = include_str!("../assets/tokens.json");
 
+/// The two layouts of the window. It is a property of the theme: Ash looks as it did before
+/// Lumen (`app/classic`), and behaves like Lumen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Design {
+    #[default]
+    Lumen,
+    Classic,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeName {
     Ash,
@@ -29,6 +38,14 @@ impl ThemeName {
         match self {
             Self::Ash => "Ash",
             Self::Lumen => "Lumen",
+        }
+    }
+
+    /// How the window is drawn in it.
+    pub fn design(self) -> Design {
+        match self {
+            Self::Ash => Design::Classic,
+            Self::Lumen => Design::Lumen,
         }
     }
 
@@ -129,6 +146,15 @@ pub struct Theme {
     pub prism: [Hsla; 5],
     pub accent: Hsla,
     pub on_accent: Hsla,
+    /// The classic design's: states, and three greys (tree lines and total lines, the last
+    /// parts of a meter, the area under a curve).
+    pub ok: Hsla,
+    pub warn: Hsla,
+    pub err: Hsla,
+    pub info: Hsla,
+    pub ctx: Hsla,
+    pub dim: Hsla,
+    pub area: Hsla,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
 }
@@ -163,6 +189,13 @@ impl Theme {
             prism: p.prism.map(c),
             accent: c(p.accent),
             on_accent: c(p.on_accent),
+            ok: c(p.ok),
+            warn: c(p.warn),
+            err: c(p.err),
+            info: c(p.info),
+            ctx: c(mix(p.fg_muted, p.bg, 0.2)),
+            dim: c(mix(p.line, p.fg_muted, 0.3)),
+            area: c(mix(p.surface, p.line, 0.6)),
             font_sans: p.sans.into(),
             font_mono: p.mono.into(),
         }

@@ -9,7 +9,7 @@ use gpui::{AnyElement, Background, ClickEvent, Context, Div, FontWeight, Hsla, I
 
 use super::kit::{self, keycap, label, mono};
 use super::{AmApp, top};
-use crate::columns::{self, ColId};
+use crate::columns::ColId;
 use crate::keymap::{Action, Box_};
 use crate::settings::{Boxes, CpuStyle, DISPLAY_OPTS, Density, INTERVALS, LAYOUTS};
 use crate::strict;
@@ -40,10 +40,13 @@ pub enum Ctl {
     Column(ColId),
     /// The "Change…" button and its menu.
     Theme,
+    // the classic design's: the next preset, and one of [`THEMES`]
+    Preset,
+    Look(usize),
 }
 
 /// (what, column, row) on the page: only the order and neighbourhood count.
-type Place = (Ctl, i32, i32);
+pub(super) type Place = (Ctl, i32, i32);
 
 /// The options shown: watts only where some are measured, the processor's or a card's.
 fn options(app: &AmApp) -> Vec<(&'static str, &'static str, &'static str)> {
@@ -67,6 +70,9 @@ fn halves(n: usize, one: bool) -> usize {
 const STYLES: [Pick; 3] = [Pick::Cores, Pick::EveryCore, Pick::NetScale];
 
 fn places(app: &AmApp, cx: &gpui::App) -> Vec<Place> {
+    if app.is_classic() {
+        return super::classic::setup_places(app);
+    }
     let one = app.widths.narrow;
     let mut v = Vec::new();
     match app.setup_tab {
@@ -167,18 +173,24 @@ fn pick_words(p: Pick) -> Vec<String> {
 }
 
 const CORES: [CpuStyle; 3] = [CpuStyle::Graph, CpuStyle::Bar, CpuStyle::Text];
+/// In the order of the classic design.
+pub(super) const CLASSIC_CORES: [CpuStyle; 3] = [CpuStyle::Bar, CpuStyle::Text, CpuStyle::Graph];
 const DENSITIES: [Density; 3] = [Density::Tight, Density::Normal, Density::Loose];
 
 impl AmApp {
     /// The table shown on "Tables and columns".
-    fn edited(&self) -> usize {
+    pub(super) fn edited(&self) -> usize {
         self.setup_screen.min(self.s.screens.len() - 1)
+    }
+
+    fn cores(&self) -> [CpuStyle; 3] {
+        if self.is_classic() { CLASSIC_CORES } else { CORES }
     }
 
     fn picked(&self, p: Pick) -> usize {
         match p {
             Pick::Every => INTERVALS.iter().position(|v| *v == self.s.interval_ms),
-            Pick::Cores => CORES.iter().position(|s| *s == self.s.cpu_style),
+            Pick::Cores => self.cores().iter().position(|s| *s == self.s.cpu_style),
             Pick::EveryCore => Some(self.s.every_core as usize),
             Pick::NetScale => Some(self.s.display.net_fixed as usize),
             Pick::Rows => DENSITIES.iter().position(|d| *d == self.s.density),
@@ -186,13 +198,13 @@ impl AmApp {
         .unwrap_or(0)
     }
 
-    fn pick(&mut self, p: Pick, i: usize, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, p: Pick, i: usize, cx: &mut Context<Self>) {
         match p {
             Pick::Every => {
                 self.s.interval_ms = INTERVALS[i];
                 self.set_interval(0, cx);
             }
-            Pick::Cores => self.s.cpu_style = CORES[i],
+            Pick::Cores => self.s.cpu_style = self.cores()[i],
             Pick::EveryCore => self.s.every_core = i == 1,
             Pick::NetScale => self.s.display.net_fixed = i == 1,
             Pick::Rows => self.s.density = DENSITIES[i],
@@ -202,7 +214,7 @@ impl AmApp {
     }
 
     /// Space, Enter or a click on a control. A picker goes on to its next value.
-    fn press(&mut self, c: Ctl, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn press(&mut self, c: Ctl, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Ctl::Option(id) => self.toggle_display(id, cx),
             Ctl::Pick(p) => self.pick(p, (self.picked(p) + 1) % pick_words(p).len(), cx),
@@ -210,8 +222,9 @@ impl AmApp {
             Ctl::Part(b) => self.apply(Action::ToggleBox(b), window, cx),
             Ctl::Table(i) => self.setup_screen = i,
             Ctl::NewTable => {
-                let n = (1..).find(|n| !self.s.screens.iter().any(|s| s.name == columns::new_screen(*n).name)).unwrap_or(1);
-                self.s.screens.push(columns::new_screen(n.max(self.s.screens.len() + 1)));
+                let n = (1..).find(|n| !self.s.screens.iter().any(|s| s.name == self.s.new_table(*n).name)).unwrap_or(1);
+                let new = self.s.new_table(n.max(self.s.screens.len() + 1));
+                self.s.screens.push(new);
                 self.setup_screen = self.s.screens.len() - 1;
                 self.screens_changed(cx);
             }
@@ -245,18 +258,22 @@ impl AmApp {
                 self.setup_menu = !self.setup_menu;
                 self.mi = THEMES.iter().position(|t| *t == self.s.own_theme()).unwrap_or(0);
             }
+            Ctl::Preset => self.next_preset(cx),
+            Ctl::Look(i) => self.pick_theme(i, cx),
         }
         cx.notify();
     }
 
     /// Move a column of the edited table one place earlier or later.
-    fn move_column(&mut self, c: ColId, d: i32, cx: &mut Context<Self>) {
+    pub(super) fn move_column(&mut self, c: ColId, d: i32, cx: &mut Context<Self>) {
         let i = self.edited();
+        let classic = self.is_classic();
         let cols = &mut self.s.screens[i].cols;
-        // 0 is the name
+        // 0 is the name, in the classic design it is the last one
+        let free = if classic { 0..cols.len() as i32 - 1 } else { 1..cols.len() as i32 };
         if let Some(p) = cols.iter().position(|x| *x == c) {
             let to = p as i32 + d;
-            if to >= 1 && (to as usize) < cols.len() {
+            if free.contains(&(p as i32)) && free.contains(&to) {
                 cols.swap(p, to as usize);
                 self.screens_changed(cx);
             }
@@ -306,7 +323,7 @@ impl AmApp {
         self.show_page((self.setup_tab as i32 + d).rem_euclid(PAGES.len() as i32) as usize);
     }
 
-    fn show_page(&mut self, i: usize) {
+    pub(super) fn show_page(&mut self, i: usize) {
         self.setup_tab = i;
         self.setup_at = None;
         self.setup_menu = false;
@@ -315,7 +332,7 @@ impl AmApp {
 }
 
 /// The theme menu: like the shell, or one of its own.
-const THEMES: [Option<ThemeName>; 3] = [None, Some(ThemeName::Lumen), Some(ThemeName::Ash)];
+pub(super) const THEMES: [Option<ThemeName>; 3] = [None, Some(ThemeName::Lumen), Some(ThemeName::Ash)];
 
 /// `inner` with the ring of the arrows around it while they are on `c`.
 fn ringed(app: &AmApp, c: Ctl, radius: Pixels, inner: impl IntoElement, cx: &Context<AmApp>) -> Div {

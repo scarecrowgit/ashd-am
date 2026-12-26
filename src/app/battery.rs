@@ -18,7 +18,7 @@ use crate::strict;
 use crate::theme::{Theme, theme};
 
 /// The report, recomputed when new samples arrive (at most every 10 s of them).
-fn report(app: &mut AmApp, now: f64) -> Arc<Report> {
+pub(super) fn report(app: &mut AmApp, now: f64) -> Arc<Report> {
     let Ok(h) = app.hist.read() else { return Arc::default() };
     // a paused view ends at its moment
     let frames = h.power();
@@ -37,10 +37,10 @@ fn report(app: &mut AmApp, now: f64) -> Arc<Report> {
 
 // ── words and numbers ─────────────────────────────────────────────────────
 
-const NONE: &str = "—";
+pub(super) const NONE: &str = "—";
 
 /// `4 min`, `1 h 08 min`, `94 h 34 min`.
-fn hm(s: f64) -> String {
+pub(super) fn hm(s: f64) -> String {
     match (s / 60.0).round() as u64 {
         0 => NONE.into(),
         m if m < 60 => format!("{m} min"),
@@ -49,7 +49,7 @@ fn hm(s: f64) -> String {
 }
 
 /// The same for a narrow column: `0 h 30`.
-fn hm_short(s: f64) -> String {
+pub(super) fn hm_short(s: f64) -> String {
     match (s / 60.0).round() as u64 {
         0 => NONE.into(),
         m => format!("{} h {:02}", m / 60, m % 60),
@@ -57,25 +57,25 @@ fn hm_short(s: f64) -> String {
 }
 
 /// `4.8 Wh`, or a dash for nothing.
-fn wh(e: f64) -> String {
+pub(super) fn wh(e: f64) -> String {
     if e >= 0.05 { format!("{e:.1} Wh") } else { NONE.into() }
 }
 
 /// What a suspend cost: `−2.1%` of the pack, from the energy where the pack's size is known
 /// (the level only comes in whole percents).
-fn drain(e: f64, pct: f64, full: Option<f64>) -> String {
+pub(super) fn drain(e: f64, pct: f64, full: Option<f64>) -> String {
     match full.map_or(pct, |f| e / f * 100.0) {
         p if p < 0.05 => "0%".into(),
         p => format!("−{p:.1}%"),
     }
 }
 
-fn weekday(t: f64) -> &'static str {
+pub(super) fn weekday(t: f64) -> &'static str {
     ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][format::local(t).wday as usize % 7]
 }
 
 /// The day of `t` as seen from `now`: "Today", "Thursday", "17 Dec" from a week ago on.
-fn day_name(t: f64, now: f64) -> String {
+pub(super) fn day_name(t: f64, now: f64) -> String {
     let today = format::local_midnight(now);
     if t >= today {
         "Today".into()
@@ -87,12 +87,12 @@ fn day_name(t: f64, now: f64) -> String {
 }
 
 /// "Last night" for the long sleep that ended today, else the day it began.
-fn night_name(t0: f64, t1: f64, now: f64) -> String {
+pub(super) fn night_name(t0: f64, t1: f64, now: f64) -> String {
     let today = format::local_midnight(now);
     if t1 >= today && t0 < today + 5.0 * 3600.0 && t1 - t0 >= 3.0 * 3600.0 { "Last night".into() } else { day_name(t0, now) }
 }
 
-fn clock(t: f64) -> String {
+pub(super) fn clock(t: f64) -> String {
     format::clock(t, ClockFmt::Hm)
 }
 
@@ -103,7 +103,7 @@ fn at(t: f64, now: f64) -> String {
 
 /// The heading and the sentence after it. `rate` is the steady draw or charge rate the time
 /// left is counted from.
-fn headline(p: &PowerFrame, rate: Option<f32>, plug_changed: Option<f64>, now: f64) -> (String, String) {
+pub(super) fn headline(p: &PowerFrame, rate: Option<f32>, plug_changed: Option<f64>, now: f64) -> (String, String) {
     let level = format!("{}%", p.level.round() as i32);
     let left = rate.and_then(|w| power::time_left(p, w)).filter(|s| *s >= 60.0).map(|s| hm((s / 60.0).floor() * 60.0));
     let watts = p.watts.map(|w| format::watts(w as f64));
@@ -122,16 +122,16 @@ fn headline(p: &PowerFrame, rate: Option<f32>, plug_changed: Option<f64>, now: f
 }
 
 /// One share of the draw.
-struct Share {
-    name: &'static str,
-    note: String,
-    watts: f64,
-    color: Hsla,
+pub(super) struct Share {
+    pub name: &'static str,
+    pub note: String,
+    pub watts: f64,
+    pub color: Hsla,
 }
 
 /// The measured parts of a whole: of the machine's draw on battery, else (on the charger, or
 /// when the two meters contradict each other) of the chip alone. (total W, whole machine?, parts)
-fn shares(draw: Option<f64>, r: &Rapl, cpu: f64, t: &Theme) -> (f64, bool, Vec<Share>) {
+pub(super) fn shares(draw: Option<f64>, r: &Rapl, cpu: f64, t: &Theme) -> (f64, bool, Vec<Share>) {
     let chip = r.package as f64;
     let draw = draw.filter(|d| *d >= chip);
     let rest = (chip - r.cores as f64 - r.gpu as f64).max(0.0);
@@ -243,13 +243,13 @@ fn tiles(info: &BatteryInfo, level: f32, draw: Option<f64>, rapl: Option<&Rapl>,
 }
 
 /// A cell of the periods table: the value and a quiet second one.
-type Cell = (String, String);
+pub(super) type Cell = (String, String);
 
-const PERIOD_ROWS: [&str; 9] = ["On battery, awake", "Screen on", "Screen off", "Asleep", "Used", LASTS, "On the charger", "Charged", "Not measured"];
+pub(super) const PERIOD_ROWS: [&str; 9] = ["On battery, awake", "Screen on", "Screen off", "Asleep", "Used", LASTS, "On the charger", "Charged", "Not measured"];
 /// An estimate: without one for any period its row is left out.
-const LASTS: &str = "A full pack lasts";
+pub(super) const LASTS: &str = "A full pack lasts";
 
-fn period(u: &Usage, full: Option<f64>) -> [Cell; 9] {
+pub(super) fn period(u: &Usage, full: Option<f64>) -> [Cell; 9] {
     let one = |a: String| (a, String::new());
     // the pack in % per hour awake; from the level where the energy is unknown
     let pace = match (u.awake_w(), full) {
@@ -372,7 +372,7 @@ fn goes(draw: Option<f64>, r: &Rapl, cpu: f64, cx: &Context<AmApp>) -> Div {
 }
 
 /// The 24 hours of a day: 3 px of what the machine did, 1 px under it on the charger.
-fn hours(d: &Day, t: &Theme) -> impl IntoElement + use<> {
+pub(super) fn hours(d: &Day, t: &Theme) -> impl IntoElement + use<> {
     let len = (d.to - d.from).max(1.0);
     let at = move |x: f64, from: f64| ((x - from) / len).clamp(0.0, 1.0) as f32;
     // the brief ones last, so that a minute awake still shows in a night
